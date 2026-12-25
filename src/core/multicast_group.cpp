@@ -1329,6 +1329,15 @@ void MulticastGroup::get_buffer_and_send_auto_null(subgroup_id_t subgroup_num) {
     }
 }
 
+// A compressed header says "the next N messages are null". Once a real message
+// takes an index, later nulls no longer follow the queued ones directly, and
+// counting them together would make receivers skip the real message.
+// Send the queued nulls uncompressed instead. The caller holds msg_state_mtx.
+void MulticastGroup::end_null_run(subgroup_id_t subgroup_num) {
+    first_null_index[subgroup_num] = -1;
+    num_nulls_queued[subgroup_num] = 0;
+}
+
 uint8_t* MulticastGroup::get_sendbuffer_ptr(subgroup_id_t subgroup_num,
                                             long long unsigned int payload_size,
                                             bool cooked_send) {
@@ -1399,6 +1408,7 @@ uint8_t* MulticastGroup::get_sendbuffer_ptr(subgroup_id_t subgroup_num,
 
         next_sends[subgroup_num] = std::move(msg);
         future_message_indices[subgroup_num]++;
+        end_null_run(subgroup_num);
 
         last_transfer_medium[subgroup_num] = true;
         return buf + sizeof(header);
@@ -1426,6 +1436,7 @@ uint8_t* MulticastGroup::get_sendbuffer_ptr(subgroup_id_t subgroup_num,
         ((header*)buf)->num_nulls = 0;
         ((header*)buf)->cooked_send = cooked_send;
         future_message_indices[subgroup_num]++;
+        end_null_run(subgroup_num);
         dbg_default_trace("Subgroup {}: get_sendbuffer_ptr increased future_message_indices to {}",
                           subgroup_num, future_message_indices[subgroup_num]);
 
