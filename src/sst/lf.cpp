@@ -492,8 +492,12 @@ int _resources::post_remote_send(
 
         auto remote_has_failed = [this]() { return remote_failed.load(); };
         if(op == 1) {  //write
+            uint64_t flags = completion ? FI_COMPLETION : 0;
+            // View changes write their last updates, wait here, then run a TCP
+            // barrier. By default this provider only reports that data was sent.
+            if(completion && !strcmp(g_ctxt.fi->fabric_attr->prov_name, "tcp")) flags |= FI_DELIVERY_COMPLETE;
             ret = retry_on_eagain_unless("fi_writemsg failed.", remote_has_failed,
-                                         fi_writemsg, this->ep, &msg, (completion) ? FI_COMPLETION : 0);
+                                         fi_writemsg, this->ep, &msg, flags);
         } else {  // read op==0
             ret = retry_on_eagain_unless("fi_readmsg failed.", remote_has_failed,
                                          fi_readmsg, this->ep, &msg, (completion) ? FI_COMPLETION : 0);
