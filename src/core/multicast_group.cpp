@@ -1054,6 +1054,9 @@ void MulticastGroup::register_predicates() {
                     return true;
                 };
                 auto sender_trig = [=](DerechoSST& sst) {
+                    // The sender may have just found that it must wait and be
+                    // about to sleep. It holds this lock until it does.
+                    { std::lock_guard<std::recursive_mutex> lock(msg_state_mtx); }
                     sender_cv.notify_all();
                     next_message_to_deliver[subgroup_num]++;
                 };
