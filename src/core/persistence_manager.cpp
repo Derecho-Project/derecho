@@ -198,6 +198,8 @@ void PersistenceManager::handle_persist_request(subgroup_id_t subgroup_id, persi
     } catch(persistent::persistent_exception& exp) {
         dbg_debug(persistence_logger, "exception on persist():subgroup={},ver={},what={}.", subgroup_id, version, exp.what());
         std::cout << "exception on persistent:subgroup=" << subgroup_id << ",ver=" << version << "exception message:" << exp.what() << std::endl;
+        // A failed disk cannot vote for a later frontier or block the healthy primary.
+        std::terminate();
     }
 }
 

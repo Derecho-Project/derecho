@@ -39,6 +39,19 @@ inline std::string getPersFilePath() {
     return std::string(derecho::getConfString(derecho::Conf::PERS_FILE_PATH));
 }
 
+inline void syncPersistentParent(const std::string& path) {
+    const auto slash = path.find_last_of('/');
+    const auto parent = slash == std::string::npos ? "." : path.substr(0, slash ? slash : 1);
+    int fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if(fd < 0) throw persistent::persistent_file_error("Open persistent directory", errno);
+    int error = fsync(fd) ? errno : 0;
+    if(close(fd) && !error) error = errno;
+    if(error) throw persistent::persistent_file_error("Sync persistent directory", error);
+}
+
+void replacePersistentFile(const std::string& temp, const std::string& path,
+                           const void* data, size_t size);
+
 // verify the existence of a folder
 // Check if directory exists or not. Create it on absence.
 // return error if creating failed
@@ -53,6 +66,7 @@ inline void checkOrCreateDir(const std::string& dirPath) {
         if(mkdir(dirPath.c_str(), 0700) != 0) {
             throw persistent::persistent_file_error("Failed to create path.", errno);
         }
+        syncPersistentParent(dirPath.substr(0, dirPath.find_last_not_of('/') + 1));
     }
 }
 
