@@ -259,15 +259,6 @@ private:
      */
     std::map<subgroup_id_t, ReplicatedObject*> objects_by_subgroup_id;
 
-    /**
-     * Updates the state of the replicated objects that correspond to subgroups
-     * identified in the provided map, by receiving serialized state from the
-     * shard leader whose ID is paired with that subgroup ID.
-     * @param subgroups_and_leaders Pairs of (subgroup ID, leader's node ID) for
-     * subgroups that need to have their state initialized from the leader.
-     */
-    void receive_objects(const std::set<std::pair<subgroup_id_t, node_id_t>>& subgroups_and_leaders);
-
     /** Base case for new_view_callback_per_type with an empty parameter pack, does nothing */
     template <typename... Empty>
     std::enable_if_t<0 == sizeof...(Empty)> new_view_callback_per_type(const View&){};

@@ -5,6 +5,8 @@
 #include "../view.hpp"
 #include "derecho_internal.hpp"
 #include <derecho/mutils-serialization/SerializationSupport.hpp>
+#include <derecho/persistent/detail/PersistLog.hpp>
+#include <derecho/persistent/detail/PersistLog.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -17,20 +19,30 @@
 
 namespace derecho {
 /**
- * Represents the data needed to log a "ragged trim" decision to disk. There
- * will be one of these per subgroup that a node belongs to, because each
- * subgroup decides its ragged edge cleanup separately.
+ * Represents the data needed to log a "ragged trim" decision to disk. Every
+ * node logs one for each shard of each subgroup, including those it is not in,
+ * so that a restart by any majority of the nodes will find it.
  */
 struct RaggedTrim : public mutils::ByteRepresentable {
     subgroup_id_t subgroup_id;
     uint32_t shard_num;
     int vid;
-    int32_t leader_id;  //Signed instead of unsigned so it can have the special value -1
+    /** The ballot under which a leader proposed this trim, or -1 if it is only an estimate from this node's log. */
+    int32_t ballot;
     std::vector<int32_t> max_received_by_sender;
+    /** During a restart, the last version in the sender's own log for this shard, or INVALID_VERSION if it has none. */
+    persistent::version_t log_version;
     RaggedTrim(subgroup_id_t subgroup_id, uint32_t shard_num, int vid,
-               int32_t leader_id, std::vector<int32_t> max_received_by_sender)
-            : subgroup_id(subgroup_id), shard_num(shard_num), vid(vid), leader_id(leader_id), max_received_by_sender(max_received_by_sender) {}
-    DEFAULT_SERIALIZATION_SUPPORT(RaggedTrim, subgroup_id, shard_num, vid, leader_id, max_received_by_sender);
+               int32_t ballot, std::vector<int32_t> max_received_by_sender,
+               persistent::version_t log_version = persistent::INVALID_VERSION)
+            : subgroup_id(subgroup_id), shard_num(shard_num), vid(vid), ballot(ballot), max_received_by_sender(max_received_by_sender), log_version(log_version) {}
+    /**
+     * True if a restart should use this record instead of the other one. A later
+     * view wins. In the same view an agreed trim beats an estimate, a later
+     * ballot beats an earlier one, and a longer log beats a shorter one.
+     */
+    bool supersedes(const RaggedTrim& other) const;
+    DEFAULT_SERIALIZATION_SUPPORT(RaggedTrim, subgroup_id, shard_num, vid, ballot, max_received_by_sender, log_version);
 };
 
 /**

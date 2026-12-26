@@ -19,6 +19,7 @@
 #include <byteswap.h>
 #include <errno.h>
 #include <iostream>
+#include <random>
 #include <rdma/fabric.h>
 #include <rdma/fi_cm.h>
 #include <rdma/fi_domain.h>
@@ -57,7 +58,7 @@ __LITTLE_ENDIAN nor __BIG_ENDIAN
 
 namespace sst {
 
-static constexpr size_t max_lf_addr_size = 128 - sizeof(uint32_t) - 2 * sizeof(uint64_t);
+static constexpr size_t max_lf_addr_size = 128 - sizeof(uint32_t) - 3 * sizeof(uint64_t);
 
 /**
  * passive endpoint info to be exchanged.
@@ -68,6 +69,7 @@ struct cm_con_data_t {
     // local endpoint address
     uint64_t mr_key;  // local memory key
     uint64_t vaddr;   // virtual addr
+    uint64_t ticket;  // the connecting side returns this with its request
 } __attribute__((packed));
 
 /**
@@ -134,6 +136,13 @@ bool lf_completion_entry_ctxt::finish_write(void* context, int32_t result) {
 }
 tcp::tcp_connections* sst_connections;
 tcp::tcp_connections* external_client_connections;
+static std::function<bool(uint32_t)> peer_failed;
+// A joining node connects only after it has received its state.
+static constexpr std::chrono::seconds connect_limit(60);
+
+void set_failure_check(std::function<bool(uint32_t)> check) {
+    peer_failed = std::move(check);
+}
 // singleton: global states
 lf_ctxt g_ctxt;
 
@@ -255,137 +264,91 @@ int _resources::init_endpoint(struct fi_info* fi) {
     return ret;
 }
 
+/** Waits for a connection event, or returns false if the wait failed or the peer is gone. */
+static bool await_event(fid_eq* eq, uint32_t& event, void* entry, size_t size, tcp::tcp_connections& peers, uint32_t peer) {
+    while(true) {
+        const ssize_t got = fi_eq_sread(eq, &event, entry, size, 50, 0);
+        if(got >= static_cast<ssize_t>(sizeof(fi_eq_cm_entry))) return true;
+        if(got == -FI_EAVAIL) {
+            fi_eq_err_entry error{};
+            fi_eq_readerr(eq, &error, 0);
+            dbg_warn(g_ctxt.sst_logger, "Connection to node {} failed: {}", peer, fi_strerror(error.err));
+            return false;
+        }
+        if(got != 0 && got != -FI_EAGAIN && got != -FI_ETIMEDOUT && got != -FI_EINTR) return false;
+        if(peers.is_lost(peer)) return false;
+    }
+}
+
 void _resources::connect_endpoint(bool is_lf_server) {
-    dbg_trace(sst_logger, "preparing connection to remote node(id={})...\n", this->remote_id);
-    struct cm_con_data_t local_cm_data, remote_cm_data;
+    static std::atomic<uint64_t> next_ticket{std::random_device{}()};
+    const uint64_t ticket = next_ticket++;
+    cm_con_data_t local{}, remote{};
+    local.pep_addr_len = htonl((uint32_t)g_ctxt.pep_addr_len);
+    memcpy(&local.pep_addr, &g_ctxt.pep_addr, g_ctxt.pep_addr_len);
+    local.mr_key = htonll(this->mr_lwkey);
+    local.vaddr = htonll((uint64_t)this->write_buf);  // for pull mode
+    local.ticket = ticket;
 
-    // STEP 1 exchange CM info
-    dbg_trace(sst_logger, "Exchanging connection management info.");
-    local_cm_data.pep_addr_len = (uint32_t)htonl((uint32_t)g_ctxt.pep_addr_len);
-    memcpy((void*)&local_cm_data.pep_addr, &g_ctxt.pep_addr, g_ctxt.pep_addr_len);
-    local_cm_data.mr_key = (uint64_t)htonll(this->mr_lwkey);
-    local_cm_data.vaddr = (uint64_t)htonll((uint64_t)this->write_buf);  // for pull mode
-
+    tcp::tcp_connections* peers = sst_connections->contains_node(remote_id) ? sst_connections : external_client_connections;
+    if(!peers->contains_node(remote_id)) {
+        dbg_warn(sst_logger, "No TCP connection exists with node {}, cannot exchange connection info", remote_id);
+        return;
+    }
     try {
-        if(sst_connections->contains_node(this->remote_id)) {
-            sst_connections->exchange(this->remote_id, local_cm_data, remote_cm_data);
-        } else if(external_client_connections->contains_node(this->remote_id)) {
-            external_client_connections->exchange(this->remote_id, local_cm_data, remote_cm_data);
-        } else {
-            dbg_error(sst_logger, "No TCP connection exists with node {}, cannot exchange connection info", this->remote_id);
-            crash_with_message("No TCP connection exists with node %d, cannot exchange connection info\n", this->remote_id);
-        }
+        peers->exchange(remote_id, local, remote);
     } catch(tcp::socket_error&) {
-        dbg_error(sst_logger, "Failed to exchange connection management info with node {}", this->remote_id);
-        crash_with_message("Failed to exchange connection management info with node %d\n", this->remote_id);
+        dbg_warn(sst_logger, "Failed to exchange connection management info with node {}", remote_id);
+        return;
     }
+    remote.pep_addr_len = ntohl(remote.pep_addr_len);
+    this->mr_rwkey = ntohll(remote.mr_key);
+    this->remote_fi_addr = (fi_addr_t)ntohll(remote.vaddr);
 
-    remote_cm_data.pep_addr_len = (uint32_t)ntohl(remote_cm_data.pep_addr_len);
-    this->mr_rwkey = (uint64_t)ntohll(remote_cm_data.mr_key);
-    this->remote_fi_addr = (fi_addr_t)ntohll(remote_cm_data.vaddr);
-    dbg_trace(sst_logger, "Exchanging connection management info succeeds.");
-
-    // STEP 2 connect to remote
-    dbg_trace(sst_logger, "connect to remote node.");
-    ssize_t nRead;
-    struct fi_eq_cm_entry entry;
-    uint32_t event;
-
+    // Room for whatever private data the provider appends. InfiniBand always delivers its maximum.
+    alignas(fi_eq_cm_entry) uint8_t storage[sizeof(fi_eq_cm_entry) + 256];
+    auto& entry = *reinterpret_cast<fi_eq_cm_entry*>(storage);
+    uint32_t event = 0;
     if(is_lf_server) {
-        dbg_trace(sst_logger, "connecting as a server.");
-        dbg_trace(sst_logger, "waiting for connection.");
-
-        nRead = fi_eq_sread(g_ctxt.peq, &event, &entry, sizeof(entry), -1, 0);
-        if(nRead != sizeof(entry)) {
-            dbg_error(sst_logger, "failed to get connection from remote.");
-            crash_with_message("failed to get connection from remote. nRead=%ld\n", nRead);
-        }
-        if(init_endpoint(entry.info)) {
+        // Every peer connects through one listener, so a request left behind by
+        // a node that died must not be taken for the one we expect.
+        while(true) {
+            memset(storage, 0, sizeof(storage));
+            if(!await_event(g_ctxt.peq, event, storage, sizeof(storage), *peers, remote_id)) return;
+            if(event != FI_CONNREQ) continue;
+            uint64_t presented;
+            memcpy(&presented, entry.data, sizeof(presented));
+            if(presented == ticket) break;
             fi_reject(g_ctxt.pep, entry.info->handle, NULL, 0);
             fi_freeinfo(entry.info);
-            crash_with_message("failed to initialize server endpoint.\n");
         }
-        dbg_trace(sst_logger, "calling fi_accept()");
-        if(fi_accept(this->ep, NULL, 0)) {
-            fi_reject(g_ctxt.pep, entry.info->handle, NULL, 0);
-            fi_freeinfo(entry.info);
-            crash_with_message("failed to accept connection.\n");
-        }
+        const bool accepted = !init_endpoint(entry.info) && !fi_accept(this->ep, NULL, 0);
+        if(!accepted) fi_reject(g_ctxt.pep, entry.info->handle, NULL, 0);
         fi_freeinfo(entry.info);
-        entry.info = nullptr;
-        nRead = fi_eq_sread(this->eq, &event, &entry, sizeof(entry), -1, 0);
-        if(nRead != sizeof(entry)) {
-            dbg_error(sst_logger, "server failed to connect remote.");
-            crash_with_message("server failed to connect remote. nRead=%ld.\n", nRead);
-        }
-        dbg_debug(sst_logger, "{}:{} entry.fid={},this->ep->fid={}", __FILE__, __func__, (void*)entry.fid, (void*)&(this->ep->fid));
-        if(event != FI_CONNECTED || entry.fid != &(this->ep->fid)) {
-            fi_freeinfo(entry.info);
-            crash_with_message("SST: Unexpected CM event: %d.\n", event);
-        }
-
-        fi_freeinfo(entry.info);
+        if(!accepted) return;
     } else {
-        // libfabric connection client
-        dbg_trace(sst_logger, "connecting as a client.\n");
-        dbg_trace(sst_logger, "initiating a connection.\n");
-
-        struct fi_info* client_hints = fi_dupinfo(g_ctxt.hints);
-        struct fi_info* client_info = NULL;
-
+        fi_info* client_hints = fi_dupinfo(g_ctxt.hints);
+        fi_info* client_info = nullptr;
         client_hints->dest_addr = crash_if_nullptr("failed to malloc address space for server pep.",
-                                                   malloc, remote_cm_data.pep_addr_len);
-        memcpy((void*)client_hints->dest_addr, (void*)remote_cm_data.pep_addr, (size_t)remote_cm_data.pep_addr_len);
+                                                   malloc, remote.pep_addr_len);
+        memcpy(client_hints->dest_addr, remote.pep_addr, remote.pep_addr_len);
         client_hints->addr_format = g_ctxt.fi->addr_format;
-        client_hints->dest_addrlen = remote_cm_data.pep_addr_len;
-        dbg_trace(sst_logger, "calling fi_getinfo()");
-        fail_if_nonzero_retry_on_eagain("fi_getinfo() failed.", CRASH_ON_FAILURE,
-                                        fi_getinfo, LF_VERSION, nullptr, nullptr, 0, client_hints, &client_info);
-        if(init_endpoint(client_info)) {
-            fi_freeinfo(client_hints);
-            fi_freeinfo(client_info);
-            crash_with_message("failed to initialize client endpoint.\n");
-        }
-
-        dbg_trace(sst_logger, "calling fi_connect()");
-        fail_if_nonzero_retry_on_eagain("fi_connect()", CRASH_ON_FAILURE,
-                                        fi_connect, this->ep, remote_cm_data.pep_addr, nullptr, 0);
-        dbg_trace(sst_logger, "fi_connect() succeeded, calling fi_eq_sread()");
-        nRead = fi_eq_sread(this->eq, &event, &entry, sizeof(entry), -1, 0);
-        if(nRead != sizeof(entry)) {
-            dbg_error(sst_logger, "failed to connect remote.");
-            /* retrieve more error information */
-            struct fi_eq_err_entry errbuf;
-            ssize_t nErr = fi_eq_readerr(this->eq,&errbuf,0);
-            if (nErr > 0) {
-                dbg_error(sst_logger, "{} bytes of error read.", nErr);
-                dbg_error(sst_logger, "\terror.context={:p}",errbuf.context);
-                dbg_error(sst_logger, "\terror.data={}",errbuf.data);
-                dbg_error(sst_logger, "\terror.err={}",errbuf.err);
-                dbg_error(sst_logger, "\terror.prov_errno={}",errbuf.prov_errno);
-                dbg_error(sst_logger, "\terror.err_data={:p}",errbuf.err_data);
-                dbg_error(sst_logger, "\terror.err_data_size={}",errbuf.err_data_size);
-#ifndef NOLOG
-                char buf[4096];
-#endif
-                dbg_error(sst_logger, "\tstrerror={}",fi_eq_strerror(this->eq,errbuf.prov_errno,errbuf.err_data,buf,4096));
-            } else {
-                dbg_error(sst_logger, "Cannot read error info.");
-            }
-            crash_with_message("failed to connect remote. nRead=%ld.\n", nRead);
-        }
-        dbg_debug(sst_logger, "{}:{} entry.fid={},this->ep->fid={}", __FILE__, __func__, (void*)entry.fid, (void*)&(this->ep->fid));
-        if(event != FI_CONNECTED || entry.fid != &(this->ep->fid)) {
-            fi_freeinfo(client_hints);
-            fi_freeinfo(client_info);
-            dbg_flush(sst_logger) ;
-            crash_with_message("SST: Unexpected CM event: %d.\n", event);
-        }
-
+        client_hints->dest_addrlen = remote.pep_addr_len;
+        const bool requested = !fail_if_nonzero_retry_on_eagain("fi_getinfo() failed.", REPORT_ON_FAILURE,
+                                                                fi_getinfo, LF_VERSION, nullptr, nullptr, 0, client_hints, &client_info)
+                               && !init_endpoint(client_info)
+                               && !fail_if_nonzero_retry_on_eagain("fi_connect()", REPORT_ON_FAILURE,
+                                                                   fi_connect, this->ep, remote.pep_addr, &remote.ticket, sizeof(remote.ticket));
         fi_freeinfo(client_hints);
-        fi_freeinfo(client_info);
+        if(client_info) fi_freeinfo(client_info);
+        if(!requested) return;
     }
-    sync(remote_id);
+    if(!await_event(this->eq, event, storage, sizeof(storage), *peers, remote_id)) return;
+    if(event != FI_CONNECTED || entry.fid != &(this->ep->fid)) {
+        dbg_warn(sst_logger, "Unexpected connection event {} from node {}", event, remote_id);
+        return;
+    }
+    connected = sync(remote_id);
 }
 
 /**
@@ -439,6 +402,10 @@ _resources::_resources(
     }
     // set up the endpoint
     connect_endpoint(is_lf_server);
+    if(!connected) {
+        remote_failed = true;
+        if(!peer_failed) crash_with_message("Failed to connect to node %d\n", remote_id);
+    }
 }
 
 _resources::~_resources() {
@@ -1165,9 +1132,11 @@ void lf_initialize(const std::map<node_id_t, std::pair<ip_addr_t, uint16_t>>& in
     } else {
         uint16_t my_port = internal_ip_addrs_and_ports.at(node_id).second;
         sst_connections = new tcp::tcp_connections(node_id, my_port);
+        if(peer_failed) sst_connections->set_failure_check(peer_failed, connect_limit);
         for(const auto& node_entry : internal_ip_addrs_and_ports) {
             if(node_entry.first != node_id
                && !sst_connections->add_node(node_entry.first, node_entry.second)) {
+                if(peer_failed) continue;
                 // Following the rest of lf_initialize, crash immediately on an error instead of reporting it
                 dbg_error(logger, "lf_initialize could not establish a TCP connection to node {} at {}:{}", node_entry.first, node_entry.second.first, node_entry.second.second);
                 crash_with_message("Failure in LibFabric setup! Could not establish a TCP connection to %s:%u\n", node_entry.second.first.c_str(), node_entry.second.second);

@@ -93,6 +93,7 @@ private:
      *     side. Otherwise, it initiate a connection to remote side.
      */
     void connect_endpoint(bool is_lf_server);
+    bool connected = false;
     /** Initialize resource endpoint using fi_info
      *
      * @param fi The fi_info object
@@ -126,7 +127,7 @@ public:
     /** tx/rx completion queue */
     // struct fid_cq *txcq, *rxcq; - moved to g_ctxt
     /** Handle for the LibFabric endpoint. */
-    struct fid_ep* ep;
+    struct fid_ep* ep = nullptr;
     /** memory region for remote writer */
     struct fid_mr* write_mr;
     /** memory region for remote writer */
@@ -144,7 +145,10 @@ public:
     /** remote write memory address */
     fi_addr_t remote_fi_addr;
     /** the event queue */
-    struct fid_eq* eq;
+    struct fid_eq* eq = nullptr;
+
+    /** False if the remote node failed before the connection was complete. */
+    bool is_connected() const { return connected; }
 
     /**
      * Out-of-Band memory and send management
@@ -387,6 +391,13 @@ public:
     void post_two_sided_receive(lf_completion_entry_ctxt* ctxt, const long long int size);
     void post_two_sided_receive(lf_completion_entry_ctxt* ctxt, const long long int offset, const long long int size);
 };
+
+/**
+ * Ends every wait for a peer once the check reports that it has failed, or its
+ * TCP connection closes. Call before lf_initialize. A connection that could not
+ * be completed is then reported by is_connected() instead of ending the process.
+ */
+void set_failure_check(std::function<bool(uint32_t)> check);
 
 /**
  * Adds a new node to the SST TCP connections set.

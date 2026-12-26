@@ -2,6 +2,7 @@
 #ifndef LF_HELPER_HPP
 #define LF_HELPER_HPP
 
+#include <atomic>
 #include <derecho/config.h>
 #include <cstdint>
 #include <functional>
@@ -169,6 +170,9 @@ protected:
     /** Smart pointer for managing the endpoint */
     std::unique_ptr<fid_eq, std::function<void(fid_eq*)>> eq;
     std::unique_ptr<fid_ep, std::function<void(fid_ep*)>> ep;
+    uint32_t peer = 0;
+    /** Set when the group that owns this endpoint is being destroyed. */
+    std::shared_ptr<std::atomic<bool>> stopping;
 
     explicit endpoint() {}
 
@@ -176,6 +180,8 @@ protected:
 
 public:
     virtual ~endpoint();
+    /** Makes this endpoint stop waiting for room to post once the flag is set. */
+    void stop_when(std::shared_ptr<std::atomic<bool>> flag) { stopping = std::move(flag); }
 
     /**
      * Constructor
@@ -303,6 +309,11 @@ public:
 namespace impl {
 bool lf_initialize(const std::map<uint32_t, std::pair<ip_addr_t, uint16_t>>& ip_addrs_and_ports,
                    uint32_t node_rank);
+/**
+ * Ends every wait for a peer once the check reports that it has failed. Setting
+ * up an endpoint then throws connection_broken. Call before lf_initialize.
+ */
+void lf_set_failure_check(std::function<bool(uint32_t)> check);
 bool lf_add_connection(uint32_t new_id, const std::pair<ip_addr_t, uint16_t>& new_ip_addr_and_port);
 bool lf_remove_connection(uint32_t node_id);
 void lf_destroy();

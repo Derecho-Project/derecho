@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <list>
+#include <random>
 #include <mutex>
 #include <poll.h>
 #include <rdma/fabric.h>
@@ -56,16 +57,19 @@ inline void crash_with_message(const char* format_str, ...) {
 /**
  * Passive endpoint info to be exchange
  */
-static constexpr size_t max_lf_addr_size = 128 - sizeof(uint32_t) - 2 * sizeof(uint64_t);
+static constexpr size_t max_lf_addr_size = 128 - sizeof(uint32_t) - sizeof(uint64_t);
 struct cm_con_data_t {
     uint32_t pep_addr_len;           /** local endpoint address length */
     char pep_addr[max_lf_addr_size]; /** local endpoint address */
+    uint64_t ticket;                 /** the connecting side returns this with its request */
 } __attribute__((packed));
 
 /**
  * Object to hold the tcp connections for every node
  */
 tcp::tcp_connections* rdmc_connections;
+static std::function<bool(uint32_t)> peer_failed;
+static constexpr std::chrono::seconds connect_limit(60);
 
 /**
  * Listener to detect new incoming connections
@@ -276,106 +280,102 @@ bool sync(uint32_t r_id) {
     return true;
 }
 
+/** Waits for a connection event. Throws if the wait failed or the peer is gone. */
+static void await_event(fid_eq* eq, uint32_t& event, void* entry, size_t size, uint32_t peer) {
+    while(true) {
+        const ssize_t got = fi_eq_sread(eq, &event, entry, size, 50, 0);
+        if(got >= static_cast<ssize_t>(sizeof(fi_eq_cm_entry))) return;
+        if(got == -FI_EAVAIL) {
+            fi_eq_err_entry error{};
+            fi_eq_readerr(eq, &error, 0);
+            dbg_default_warn("RDMC connection to node {} failed: {}", peer, fi_strerror(error.err));
+            throw connection_broken();
+        }
+        if(got != 0 && got != -FI_EAGAIN && got != -FI_ETIMEDOUT && got != -FI_EINTR) throw connection_broken();
+        if(rdmc_connections->is_lost(peer)) throw connection_broken();
+    }
+}
+
 void endpoint::connect(size_t remote_index, bool is_lf_server,
                        std::function<void(endpoint*)> post_recvs) {
-    struct cm_con_data_t local_cm_data, remote_cm_data;
-    memset(&local_cm_data, 0, sizeof(local_cm_data));
-    memset(&remote_cm_data, 0, sizeof(remote_cm_data));
+    static std::atomic<uint64_t> next_ticket{std::random_device{}()};
+    peer = remote_index;
+    cm_con_data_t local{}, remote{};
+    local.pep_addr_len = htonl((uint32_t)g_ctxt.pep_addr_len);
+    memcpy(&local.pep_addr, &g_ctxt.pep_addr, g_ctxt.pep_addr_len);
+    local.ticket = next_ticket++;
 
-    /** Populate local cm struct and exchange cm info */
-    local_cm_data.pep_addr_len = (uint32_t)htonl((uint32_t)g_ctxt.pep_addr_len);
-    memcpy((void*)&local_cm_data.pep_addr, &g_ctxt.pep_addr, g_ctxt.pep_addr_len);
-
+    if(!rdmc_connections->contains_node(remote_index)) throw connection_broken();
     try {
-        rdmc_connections->exchange(remote_index, local_cm_data, remote_cm_data);
+        rdmc_connections->exchange(remote_index, local, remote);
     } catch(tcp::socket_error&) {
-        crash_with_message("RDMC failed to exchange cm info\n");
+        throw connection_broken();
     }
+    remote.pep_addr_len = ntohl(remote.pep_addr_len);
 
-    remote_cm_data.pep_addr_len = (uint32_t)ntohl(remote_cm_data.pep_addr_len);
-
-    /** Connect to remote node */
-    ssize_t nRead;
-    struct fi_eq_cm_entry entry;
-    uint32_t event;
-
+    // Room for whatever private data the provider appends. InfiniBand always delivers its maximum.
+    alignas(fi_eq_cm_entry) uint8_t storage[sizeof(fi_eq_cm_entry) + 256];
+    auto& entry = *reinterpret_cast<fi_eq_cm_entry*>(storage);
+    uint32_t event = 0;
     if(is_lf_server) {
-        /** Synchronously read from the passive event queue, init the server ep */
-        nRead = fi_eq_sread(g_ctxt.peq, &event, &entry, sizeof(entry), -1, 0);
-        if(nRead != sizeof(entry)) {
-            crash_with_message("Failed to get connection from remote. nRead=%ld\n", nRead);
-        }
-        if(init(entry.info)) {
+        // Every peer connects through one listener, so a request left behind by
+        // a node that died must not be taken for the one we expect.
+        while(true) {
+            memset(storage, 0, sizeof(storage));
+            await_event(g_ctxt.peq, event, storage, sizeof(storage), remote_index);
+            if(event != FI_CONNREQ) continue;
+            uint64_t presented;
+            memcpy(&presented, entry.data, sizeof(presented));
+            if(presented == local.ticket) break;
             fi_reject(g_ctxt.pep, entry.info->handle, NULL, 0);
             fi_freeinfo(entry.info);
-            crash_with_message("Failed to initialize server endpoint.\n");
         }
-        if(fi_accept(ep.get(), NULL, 0)) {
-            fi_reject(g_ctxt.pep, entry.info->handle, NULL, 0);
-            fi_freeinfo(entry.info);
-            crash_with_message("Failed to accept connection.\n");
-        }
+        const bool accepted = !init(entry.info) && !fi_accept(ep.get(), NULL, 0);
+        if(!accepted) fi_reject(g_ctxt.pep, entry.info->handle, NULL, 0);
         fi_freeinfo(entry.info);
-        entry.info = nullptr;
-        nRead = fi_eq_sread(this->eq.get(), &event, &entry, sizeof(entry), -1, 0);
-        if(nRead != sizeof(entry)) {
-            crash_with_message("failed to connect remote. nRead=%ld.\n", nRead);
-        }
-        if(event != FI_CONNECTED || entry.fid != &(ep->fid)) {
-            fi_freeinfo(entry.info);
-            crash_with_message("RDMC Unexpected CM event: %d.\n", event);
-        }
-        fi_freeinfo(entry.info);
+        if(!accepted) throw connection_broken();
     } else {
-        struct fi_info* client_hints = fi_dupinfo(g_ctxt.hints);
-        struct fi_info* client_info = NULL;
-
-        /** TODO document this */
+        fi_info* client_hints = fi_dupinfo(g_ctxt.hints);
+        fi_info* client_info = nullptr;
         client_hints->dest_addr = crash_if_nullptr("Failed to malloc address space for server pep.",
-                                                   malloc, remote_cm_data.pep_addr_len);
-        memcpy((void*)client_hints->dest_addr,
-               (void*)remote_cm_data.pep_addr,
-               (size_t)remote_cm_data.pep_addr_len);
+                                                   malloc, remote.pep_addr_len);
+        memcpy(client_hints->dest_addr, remote.pep_addr, remote.pep_addr_len);
         client_hints->addr_format = g_ctxt.fi->addr_format;
-        client_hints->dest_addrlen = remote_cm_data.pep_addr_len;
-        fail_if_nonzero_retry_on_eagain(
-                "fi_getinfo() failed.", CRASH_ON_FAILURE,
-                fi_getinfo, LF_VERSION, nullptr, nullptr, 0, client_hints, &client_info);
-
-        /** TODO document this */
-        if(init(client_info)) {
-            fi_freeinfo(client_hints);
-            fi_freeinfo(client_info);
-            crash_with_message("failed to initialize client endpoint.\n");
-        }
-        fail_if_nonzero_retry_on_eagain(
-                "fi_connect() failed", CRASH_ON_FAILURE,
-                fi_connect, ep.get(), remote_cm_data.pep_addr, nullptr, 0);
-
-        /** TODO document this */
-        nRead = fi_eq_sread(this->eq.get(), &event, &entry, sizeof(entry), -1, 0);
-        if(nRead != sizeof(entry)) {
-            crash_with_message("failed to connect remote. nRead=%ld.\n", nRead);
-        }
-        if(event != FI_CONNECTED || entry.fid != &(ep->fid)) {
-            fi_freeinfo(client_hints);
-            fi_freeinfo(client_info);
-            crash_with_message("RDMC Unexpected CM event: %d.\n", event);
-        }
+        client_hints->dest_addrlen = remote.pep_addr_len;
+        const bool requested = !fail_if_nonzero_retry_on_eagain("fi_getinfo() failed.", REPORT_ON_FAILURE,
+                                                                fi_getinfo, LF_VERSION, nullptr, nullptr, 0, client_hints, &client_info)
+                               && !init(client_info)
+                               && !fail_if_nonzero_retry_on_eagain("fi_connect() failed", REPORT_ON_FAILURE,
+                                                                   fi_connect, ep.get(), remote.pep_addr, &remote.ticket, sizeof(remote.ticket));
         fi_freeinfo(client_hints);
-        fi_freeinfo(client_info);
+        if(client_info) fi_freeinfo(client_info);
+        if(!requested) throw connection_broken();
     }
+    await_event(eq.get(), event, storage, sizeof(storage), remote_index);
+    if(event != FI_CONNECTED || entry.fid != &(ep->fid)) throw connection_broken();
 
     post_recvs(this);
     int tmp = -1;
     try {
         rdmc_connections->exchange(remote_index, 0, tmp);
-        if(tmp != 0) {
-            crash_with_message("Failed to sync after endpoint creation");
-        }
     } catch(tcp::socket_error&) {
-        crash_with_message("Failed to sync after endpoint creation");
+        throw connection_broken();
     }
+    if(tmp != 0) throw connection_broken();
+}
+
+/**
+ * Posts an operation, waiting for room in the queue. A peer that has died or
+ * stopped will never make room, so give up once it is gone or the view is ending.
+ */
+template <typename Function, typename... Arguments>
+static void post(const char* description, uint32_t peer, const std::shared_ptr<std::atomic<bool>>& stopping,
+                 Function function, Arguments... arguments) {
+    ssize_t result;
+    while((result = function(arguments...)) == -FI_EAGAIN) {
+        if((stopping && *stopping) || rdmc_connections->is_closed(peer)) return;
+    }
+    if(result) dbg_default_warn("{} to node {} failed: {}", description, peer, fi_strerror(-result));
 }
 
 bool endpoint::post_send(const memory_region& mr, size_t offset, size_t size,
@@ -397,9 +397,8 @@ bool endpoint::post_send(const memory_region& mr, size_t offset, size_t size,
     msg.context = (void*)(wr_id | ((uint64_t)*type.tag << type.shift_bits) | ((uint64_t)RDMA_OP_SEND) << OP_BITS_SHIFT);
     msg.data = immediate;
 
-    fail_if_nonzero_retry_on_eagain(
-            "fi_sendmsg() failed", REPORT_ON_FAILURE,
-            fi_sendmsg, ep.get(), &msg, FI_COMPLETION | FI_REMOTE_CQ_DATA);
+    post("fi_sendmsg()", peer, stopping,
+         fi_sendmsg, ep.get(), &msg, FI_COMPLETION | FI_REMOTE_CQ_DATA);
     return true;
 }
 
@@ -420,9 +419,8 @@ bool endpoint::post_recv(const memory_region& mr, size_t offset, size_t size,
     msg.addr = 0;
     msg.context = (void*)(wr_id | ((uint64_t)*type.tag << type.shift_bits) | ((uint64_t)RDMA_OP_RECV) << OP_BITS_SHIFT);
 
-    fail_if_nonzero_retry_on_eagain(
-            "fi_recvmsg() failed", REPORT_ON_FAILURE,
-            fi_recvmsg, ep.get(), &msg, FI_COMPLETION);
+    post("fi_recvmsg()", peer, stopping,
+         fi_recvmsg, ep.get(), &msg, FI_COMPLETION);
     return true;
 }
 
@@ -434,9 +432,8 @@ bool endpoint::post_empty_send(uint64_t wr_id, uint32_t immediate,
     msg.context = (void*)(wr_id | ((uint64_t)*type.tag << type.shift_bits) | ((uint64_t)RDMA_OP_SEND) << OP_BITS_SHIFT);
     msg.data = immediate;
 
-    fail_if_nonzero_retry_on_eagain(
-            "fi_sendmsg() failed", REPORT_ON_FAILURE,
-            fi_sendmsg, ep.get(), &msg, FI_COMPLETION | FI_REMOTE_CQ_DATA);
+    post("fi_sendmsg()", peer, stopping,
+         fi_sendmsg, ep.get(), &msg, FI_COMPLETION | FI_REMOTE_CQ_DATA);
     return true;
 }
 
@@ -446,9 +443,8 @@ bool endpoint::post_empty_recv(uint64_t wr_id, const message_type& type) {
     memset(&msg, 0, sizeof(msg));
     msg.context = (void*)(wr_id | ((uint64_t)*type.tag << type.shift_bits) | ((uint64_t)RDMA_OP_RECV) << OP_BITS_SHIFT);
 
-    fail_if_nonzero_retry_on_eagain(
-            "fi_recvmsg() failed", REPORT_ON_FAILURE,
-            fi_recvmsg, ep.get(), &msg, FI_COMPLETION);
+    post("fi_recvmsg()", peer, stopping,
+         fi_recvmsg, ep.get(), &msg, FI_COMPLETION);
     return true;
 }
 
@@ -486,9 +482,8 @@ bool endpoint::post_write(const memory_region& mr, size_t offset, size_t size,
     msg.rma_iov_count = 1;
     msg.context = (void*)(wr_id | ((uint64_t)*type.tag << type.shift_bits) | ((uint64_t)RDMA_OP_WRITE) << OP_BITS_SHIFT);
 
-    fail_if_nonzero_retry_on_eagain(
-            "fi_writemsg() failed", REPORT_ON_FAILURE,
-            fi_writemsg, ep.get(), &msg, FI_COMPLETION);
+    post("fi_writemsg()", peer, stopping,
+         fi_writemsg, ep.get(), &msg, FI_COMPLETION);
 
     return true;
 }
@@ -552,6 +547,10 @@ namespace impl {
 /**
  * Adds a node to the group via tcp
  */
+void lf_set_failure_check(std::function<bool(uint32_t)> check) {
+    peer_failed = std::move(check);
+}
+
 bool lf_add_connection(
         uint32_t new_id,
         const std::pair<ip_addr_t, uint16_t>& new_ip_addr_and_port) {
@@ -614,8 +613,8 @@ static void polling_loop() {
                 // endpoint has been destructed already.
                 continue;
             }
-            std::cout << "Failed to read from completion queue, fi_cq_read returned "
-                      << num_completions << ", err_entry.err=" << err_entry.err << std::endl;
+            // Usual when a member dies, or closes its groups first in a view change.
+            dbg_default_warn("RDMC operation failed: {}", fi_strerror(err_entry.err));
         }
 
         std::lock_guard<std::mutex> l(completion_handlers_mutex);
@@ -659,9 +658,11 @@ bool lf_initialize(const std::map<node_id_t, std::pair<ip_addr_t, uint16_t>>& ip
     /** Initialize the tcp connections and connect all the nodes together */
     uint16_t my_port = ip_addrs_and_ports.at(node_rank).second;
     rdmc_connections = new tcp::tcp_connections(node_rank, my_port);
+    if(peer_failed) rdmc_connections->set_failure_check(peer_failed, connect_limit);
     for(const auto& node_entry : ip_addrs_and_ports) {
         if(node_entry.first != node_rank
            && !rdmc_connections->add_node(node_entry.first, node_entry.second)) {
+            if(peer_failed) continue;
             dbg_default_error("lf_initialize could not establish a TCP connection to node {} at {}:{}", node_entry.first, node_entry.second.first, node_entry.second.second);
             return false;
         }

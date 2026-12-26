@@ -282,8 +282,21 @@ public:
     template <typename... Fields>
     void SSTInit(Fields&... fields) {
         //Initialize rows and set the "base" field of each SSTField
-        init_SSTFields(fields...);
+        SSTLayout(fields...);
+        SSTConnect();
+    }
 
+    /**
+     * The two halves of SSTInit. A subclass that gives its rows initial values
+     * must do so between them, because once a member has connected it can write
+     * to its row.
+     */
+    template <typename... Fields>
+    void SSTLayout(Fields&... fields) {
+        init_SSTFields(fields...);
+    }
+
+    void SSTConnect() {
         //Initialize res_vec with the correct offsets for each row
         unsigned int node_rank, sst_index;
         for(auto const& rank_index : members_by_id) {
@@ -301,6 +314,7 @@ public:
 #else  // use libfabric api by default
                 res_vec[sst_index] = std::make_unique<resources>(
                         node_rank, write_addr, read_addr, rowLen, rowLen, (my_node_id < node_rank));
+                if(!res_vec[sst_index]->is_connected()) freeze(sst_index);
 #endif
                 // update qp_num_to_index
                 // qp_num_to_index[res_vec[sst_index].get()->qp->qp_num] = sst_index;

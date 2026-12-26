@@ -2,6 +2,7 @@
 #ifndef GROUP_SEND_HPP
 #define GROUP_SEND_HPP
 
+#include <atomic>
 #include <derecho/config.h>
 #include <derecho/rdmc/rdmc.hpp>
 #include "detail/schedule.hpp"
@@ -100,6 +101,10 @@ private:
     } message_types;
 
 public:
+    /** Members that failed before this group was connected. If any did, it cannot be used. */
+    vector<uint32_t> unreachable;
+    /** Set to end every wait inside this group, before it is destroyed. */
+    std::shared_ptr<std::atomic<bool>> stopping = std::make_shared<std::atomic<bool>>(false);
     static void initialize_message_types();
 
     polling_group(uint16_t group_number, size_t block_size,

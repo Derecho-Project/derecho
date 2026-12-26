@@ -37,9 +37,11 @@ void DerechoSST::init_local_row_from_previous(const DerechoSST& old_sst, const i
     for(size_t i = 0; i < suspected.size(); ++i) {
         suspected[local_row][i] = false;
     }
-    for(size_t i = 0; i < global_min_ready.size(); ++i) {
-        global_min_ready[local_row][i] = false;
+    for(size_t i = 0; i < trim_failed.size(); ++i) {
+        trim_failed[local_row][i] = false;
     }
+    trim_promise[local_row] = 0;
+    trim_ballot[local_row] = 0;
     for(size_t i = 0; i < global_min.size(); ++i) {
         global_min[local_row][i] = 0;
     }
@@ -91,10 +93,32 @@ void DerechoSST::init_local_change_proposals(const int other_row) {
 }
 
 void DerechoSST::push_row_except_slots() {
-    const size_t first_push_size = (uint8_t*)std::addressof(slots[0][0]) - getBaseAddress();
-    const size_t last_push_size = slots.rowLen - slots.field_len - first_push_size;
-    put(0, first_push_size);
-    put_with_completion(first_push_size + slots.field_len, last_push_size);
+    // Cold path only. Keep dependent guards in later RMA operations, even
+    // when installing a view and when draining a wedged view.
+    put(vid);
+    put(suspected);
+    put(changes);
+    put(joiner_ips.get_base() - getBaseAddress(), num_changes.get_base() - joiner_ips.get_base());
+    put(num_changes);
+    put(num_committed);
+    put(num_acked);
+    put(num_installed);
+    if(signatures.size()) put(signatures);
+    put(persisted_num);
+    put(signed_num);
+    put(verified_num);
+    put(index);
+    put(num_received_sst);
+    put(num_received);
+    put(seq_num);
+    put(delivered_num);
+    put(wedged);
+    put(global_min);
+    put(trim_failed);
+    put(trim_promise);
+    put(trim_ballot);
+    put(local_stability_frontier);
+    put_with_completion(rip);
 }
 
 std::string DerechoSST::to_string() const {
@@ -175,11 +199,7 @@ std::string DerechoSST::to_string() const {
         for(unsigned int n = 0; n < global_min.size(); n++) {
             s << global_min[row][n] << " ";
         }
-        s << "}, global_min_ready= { ";
-        for(uint n = 0; n < global_min_ready.size(); n++) {
-            s << (global_min_ready[row] ? "T" : "F") << " ";
-        }
-        s << "}"
+        s << "}, trim_promise=" << trim_promise[row] << ", trim_ballot=" << trim_ballot[row]
           << ", local_stability_frontier={";
         for(unsigned int n = 0; n < local_stability_frontier.size(); n++) {
             s << local_stability_frontier[row][n] << " ";

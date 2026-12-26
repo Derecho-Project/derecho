@@ -6,6 +6,8 @@
 #include "locked_reference.hpp"
 
 #include <cassert>
+#include <chrono>
+#include <functional>
 #include <map>
 #include <mutex>
 
@@ -21,6 +23,10 @@ class tcp_connections {
     node_id_t my_id;
     std::unique_ptr<connection_listener> conn_listener;
     std::map<node_id_t, socket> sockets;
+    std::function<bool(node_id_t)> peer_failed;
+    std::chrono::milliseconds setup_limit{0};
+    bool refusal_is_final = false;
+    void watch(node_id_t other_id);
     bool add_connection(const node_id_t other_id,
                         const std::pair<ip_addr_t, uint16_t>& other_ip_and_port);
 public:
@@ -37,6 +43,27 @@ public:
      * @param my_id The ID of this node
      */
     tcp_connections(node_id_t my_id);
+    /**
+     * Makes every wait for a peer end when the peer has failed. Without this
+     * call, a peer that dies at the wrong moment blocks its connections for ever.
+     * @param check Returns true if the given node is known to have failed. It is
+     * called while this object is locked, so it must not call back into it.
+     * @param limit How long add_node may wait for a peer to connect
+     * @param always_listening True if peers listen on this port from the time
+     * they can be known, so that a refused connection means that one has died
+     */
+    void set_failure_check(std::function<bool(node_id_t)> check, std::chrono::milliseconds limit,
+                           bool always_listening = false);
+    /**
+     * The socket connected to a node, or null. It stays valid until the node is
+     * deleted. One thread may read from it while another writes, but the caller
+     * must make sure that nothing else uses this object meanwhile.
+     */
+    socket* find_socket(node_id_t node_id);
+    /** True if the node has failed or closed its connection, or was never connected. */
+    bool is_lost(node_id_t node_id);
+    /** True if the node has closed its connection. Never waits, so false if this object is in use. */
+    bool is_closed(node_id_t node_id);
     /**
      * Deletes all of the connections and the incoming connection listener
      * without deleting the tcp_connections object itself.

@@ -186,6 +186,7 @@ private:
     pred_handle new_sockets_handle;
     pred_handle change_commit_ready_handle;
     pred_handle leader_proposed_handle;
+    pred_handle trim_handle;
     pred_handle leader_committed_handle;
 
     /** Functions to be called whenever the view changes, to report the
@@ -276,6 +277,20 @@ private:
      */
     std::atomic<bool> bSilent = false;
 
+    /** Precedes everything sent on a state transfer connection. */
+    struct StateTransferFrame {
+        uint32_t kind;
+        subgroup_id_t subgroup;
+        int64_t value;
+    };
+    /** Requests that arrived before this node was ready to answer them. */
+    std::vector<std::pair<node_id_t, StateTransferFrame>> early_state_frames;
+
+    /** The view whose failures are reported at once. Those of a later one must wait. */
+    std::atomic<int32_t> installed_vid{-1};
+    std::mutex lost_mutex;
+    std::set<node_id_t> lost_members;
+
     std::function<void(uint32_t)> add_external_connection_upcall;
     std::function<void(uint32_t)> remove_external_connection_upcall;
 
@@ -336,14 +351,11 @@ private:
      */
     void terminate_epoch(DerechoSST& gmsSST);
     /**
-     * Runs when the leader nodes of each subgroup have finished ragged edge
-     * cleanup. Echoes the global_min they have posted in the SST to
-     * acknowledge it.
-     * @param follower_subgroups_and_shards A list of subgroups this node is a
-     * non-leader in, and the corresponding shard number for this node
+     * Runs once every member has stopped receiving, until all of them have
+     * agreed which messages to deliver before leaving the view, and have logged
+     * the decision. Then calls deliver_ragged_trim().
      */
-    void echo_ragged_trim(std::shared_ptr<std::map<subgroup_id_t, uint32_t>> follower_subgroups_and_shards,
-                          DerechoSST& gmsSST);
+    void agree_on_ragged_trim(DerechoSST& gmsSST);
     /**
      * Delivers messages that were marked deliverable by the ragged trim and
      * proceeds to finish_view_change() when this is done. Runs after every
@@ -384,83 +396,36 @@ private:
      */
     void update_tcp_connections();
 
-    /** Helper method for completing view changes; determines whether this node
-     * needs to send Replicated Object state to each node that just joined, and then
-     * sends the state if necessary. */
-    void send_objects_to_new_members(const vector_int64_2d& old_shard_leaders);
-
-    /** Sends a single subgroup's replicated object to a new member after a view change. */
-    void send_subgroup_object(subgroup_id_t subgroup_id, node_id_t new_node_id);
-
     /** Sends a joining node the new view that has been constructed to include it.*/
     void send_view(const View& new_view, tcp::socket& client_socket);
 
+    /** Saves the trims of all shards, from this node's SST row, to disk. */
+    void log_ragged_trim(int32_t ballot);
+
+    /** Stands for the trim of a shard in which every member has failed. */
+    static constexpr int no_trim = -2;
     /**
-     * Reads the global_min values for the specified subgroup (and the shard
-     * that this node belongs to) from the SST, creates a ragged trim vector
-     * with these values, and persists the ragged trim to disk
-     * @param shard_leader_rank The rank of the leader node in this node's shard
-     * of the specified subgroup
-     * @param subgroup_num The subgroup ID to compute the ragged trim for
-     * @param num_received_offset The offset into the SST's num_received field
-     * that corresponds to the specified subgroup's entries in it
-     * @param num_shard_senders The number of nodes in that shard that are active
-     * senders in the current epoch
+     * Calls function(subgroup, shard, members, senders, offset in num_received,
+     * offset in global_min) for every shard. All members compute the same offsets.
      */
-    void log_ragged_trim(const int shard_leader_rank,
-                         const subgroup_id_t subgroup_num,
-                         const uint32_t num_received_offset,
-                         const uint num_shard_senders);
+    template <typename Function>
+    static void for_each_shard(const View& view, Function&& function);
+    /** The number of entries that global_min needs for the given view. */
+    static uint32_t compute_trim_size(const View& view);
+    /** True if count is a majority of the members that have not left on purpose. */
+    bool is_majority(const DerechoSST& gmsSST, int count) const;
+
+    /** Notes that a node of the view being installed cannot be reached. */
+    void lost_during_setup(node_id_t who);
+    /** True if a node has been suspected, or was lost while installing a view. */
+    bool has_failed(node_id_t who);
+    /** Handles a failure seen by the SST of the given view, installed or not. */
+    void report_failure_in_view(int32_t vid, node_id_t who);
     /**
-     * Reads the global_min for the specified subgroup from the SST (assuming it
-     * has been computed already) and tells the current View's MulticastGroup to
-     * deliver messages up to the global_min (i.e. the computed ragged trim).
-     * @param shard_leader_rank The rank of the leader node in this node's shard
-     * of the specified subgroup
-     * @param subgroup_num The subgroup ID to deliver messages in
-     * @param num_received_offset The offset into the SST's num_received field
-     * that corresponds to the specified subgroup's entries in it
-     * @param shard_members The IDs of the members of this node's shard in the
-     * specified subgroup
-     * @param num_shard_senders The number of nodes in that shard that are active
-     * senders in the current epoch
+     * Turns every member already known to have failed into a new suspicion in
+     * the view just installed. Returns true if there were any.
      */
-    void deliver_in_order(const int shard_leader_rank,
-                          const subgroup_id_t subgroup_num, const uint32_t num_received_offset,
-                          const std::vector<node_id_t>& shard_members, uint num_shard_senders);
-    /**
-     * Implements the Ragged Edge Cleanup algorithm for a subgroup/shard leader,
-     * operating on the shard that this node is a member of. This computes the
-     * last safely-deliverable message from each sender in the shard and places
-     * it in this node's SST row in the global_min field.
-     * @param subgroup_num The subgroup ID of the subgroup to do cleanup on
-     * @param num_received_offset The offset into the SST's num_received field
-     * that corresponds to the specified subgroup's entries in it
-     * @param shard_members The IDs of the members of this node's shard in the
-     * specified subgroup
-     * @param num_shard_senders The number of nodes in that shard that are active
-     * senders in the current epoch
-     */
-    void leader_ragged_edge_cleanup(const subgroup_id_t subgroup_num,
-                                    const uint32_t num_received_offset,
-                                    const std::vector<node_id_t>& shard_members,
-                                    uint num_shard_senders);
-    /**
-     * Implements the Ragged Edge Cleanup algorithm for a non-leader node in a
-     * subgroup. This simply waits for the leader to write a value to global_min
-     * and then copies and uses it.
-     * @param subgroup_num The subgroup ID of the subgroup to do cleanup on
-     * @param shard_leader_rank The rank of the leader node in this node's shard
-     * of the specified subgroup
-     * @param num_received_offset The offset into the SST's num_received field
-     * that corresponds to the specified subgroup's entries in it
-     * @param num_shard_senders The number of nodes in that shard that are active
-     * senders in the current epoch
-     */
-    void follower_ragged_edge_cleanup(const subgroup_id_t subgroup_num,
-                                      uint shard_leader_rank,
-                                      const uint32_t num_received_offset,
-                                      uint num_shard_senders);
+    bool suspect_lost_members();
 
     /* -- Static helper methods that implement chunks of view-management functionality -- */
     /** Copies the local node's suspected array from the SST to an ordinary vector. */
@@ -484,8 +449,13 @@ private:
      * installed, includes a change with the end-of-view marker set to true.
      */
     static bool end_of_view_committed(const DerechoSST& gmsSST, const int rank_of_leader);
-    /** Returns the minimum value of num_acked across all non-failed members */
-    static int min_acked(const DerechoSST& gmsSST, const std::vector<char>& failed);
+    /**
+     * Returns the number of the last change in this leader's batch if every live
+     * member has echoed the whole batch, or else the number already installed.
+     */
+    static int agreed_changes(const DerechoSST& gmsSST, const View& curr_view);
+    /** Returns true if two members list the same first changes, with the view ending at the same one. */
+    static bool same_changes(const DerechoSST& gmsSST, const int rank, const int other_rank, const int length);
     /** Returns true if all non-failed nodes suspect all nodes lower in rank than the current leader */
     static bool previous_leaders_suspected(const DerechoSST& gmsSST, const View& curr_view);
 
@@ -783,14 +753,6 @@ public:
     void truncate_logs();
 
     /**
-     * An extra setup method only needed during total restart. Sends Replicated
-     * Object data (most importantly, the persistent logs) to all members of a
-     * shard if this node is listed as that shard's leader. This function does
-     * nothing if this node is not in total restart mode.
-     */
-    void send_logs();
-
-    /**
      * Sets up RDMA sessions for the multicast groups within this group. This
      * should only be called once the initial view is committed by the leader.
      * @param callbacks The set of user-defined callback functions for message
@@ -837,6 +799,23 @@ public:
      * to complete state transfer.
      */
     const vector_int64_2d& get_old_shard_leaders() const { return prior_view_shard_leaders; }
+
+    /**
+     * The nodes that a new member can ask for the state of a shard: the members
+     * that were in it before, or the old shard leader if there are none left.
+     * The result is the same at every node.
+     */
+    static std::vector<node_id_t> get_state_donors(const View& view, subgroup_id_t subgroup_id, uint32_t shard,
+                                                   int64_t leader, bool total_restart);
+    /**
+     * Receives the state of the subgroups in wanted, and sends the state that
+     * this node holds to every member that needs it.
+     * @param departing True to send only the state of shards that this node is
+     * leaving, which must happen before their objects are destroyed
+     */
+    void transfer_state(const View& view, const vector_int64_2d& old_shard_leaders,
+                        const std::set<std::pair<subgroup_id_t, node_id_t>>& wanted,
+                        bool total_restart, bool departing);
 
     /**
      * Gets a locked reference to the TCP socket connected to a particular node

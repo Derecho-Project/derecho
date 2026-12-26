@@ -12,6 +12,13 @@
 
 namespace derecho {
 
+bool RaggedTrim::supersedes(const RaggedTrim& other) const {
+    const auto rank = [](const RaggedTrim& trim) {
+        return std::make_tuple(trim.vid, trim.ballot, RestartState::ragged_trim_to_latest_version(trim.vid, trim.max_received_by_sender));
+    };
+    return rank(*this) > rank(other);
+}
+
 void RestartState::load_ragged_trim(const View& curr_view) {
     auto vm_logger = spdlog::get(LoggerFactory::VIEWMANAGER_LOGGER_NAME);
     //If this method is called more than once, it should be idempotent
@@ -22,16 +29,20 @@ void RestartState::load_ragged_trim(const View& curr_view) {
     for(const auto& type_id_and_indices : curr_view.subgroup_ids_by_type_id) {
         for(uint32_t subgroup_index = 0; subgroup_index < type_id_and_indices.second.size(); ++subgroup_index) {
             subgroup_id_t subgroup_id = type_id_and_indices.second.at(subgroup_index);
-            //We only care if the subgroup's ID is in my_subgroups
+            for(uint32_t shard = 0; shard < curr_view.subgroup_shard_views.at(subgroup_id).size(); ++shard) {
+                auto trim = persistent::loadObject<RaggedTrim>(ragged_trim_filename(subgroup_id, shard).c_str());
+                if(trim && trim->vid == curr_view.vid) logged_ragged_trim[subgroup_id].emplace(shard, std::move(trim));
+            }
+            //For the shard that this node belongs to, if any, also report the length of its log
             auto subgroup_shard_ptr = curr_view.my_subgroups.find(subgroup_id);
             if(subgroup_shard_ptr != curr_view.my_subgroups.end()) {
                 //If the subgroup ID is in my_subgroups, its value is this node's shard number
                 uint32_t shard_num = subgroup_shard_ptr->second;
-                std::unique_ptr<RaggedTrim> ragged_trim = persistent::loadObject<RaggedTrim>(
-                        ragged_trim_filename(subgroup_id, shard_num).c_str());
-                //If there was a logged ragged trim from an obsolete View, it's the same as not having a logged ragged trim
-                if(ragged_trim == nullptr || ragged_trim->vid < curr_view.vid) {
-                    dbg_debug(vm_logger, "No ragged trim information found for subgroup {}, synthesizing it from logs", subgroup_id);
+                RaggedTrim* logged = nullptr;
+                if(auto found = logged_ragged_trim[subgroup_id].find(shard_num); found != logged_ragged_trim[subgroup_id].end()) {
+                    logged = found->second.get();
+                }
+                {
                     //Get the latest persisted version number from this subgroup's object's log
                     //(this requires converting the type ID to a std::type_index)
                     persistent::version_t last_persisted_version = persistent::getMinimumLatestPersistedVersion(curr_view.subgroup_type_order.at(type_id_and_indices.first),
@@ -40,6 +51,11 @@ void RestartState::load_ragged_trim(const View& curr_view) {
                         //There was no persistent file for this object; it must have been a volatile subgroup
                         continue;
                     }
+                    if(logged) {
+                        logged->log_version = last_persisted_version;
+                        continue;
+                    }
+                    dbg_debug(vm_logger, "No ragged trim information found for subgroup {}, synthesizing it from logs", subgroup_id);
                     int32_t last_vid, last_seq_num;
                     std::tie(last_vid, last_seq_num) = persistent::unpack_version<int32_t>(last_persisted_version);
                     //Divide the sequence number into sender rank and message counter
@@ -56,11 +72,9 @@ void RestartState::load_ragged_trim(const View& curr_view) {
                     for(uint sender_rank = last_sender + 1; sender_rank < num_shard_senders; ++sender_rank) {
                         max_received_by_sender[sender_rank] = last_message_counter - 1;
                     }
-                    ragged_trim = std::make_unique<RaggedTrim>(subgroup_id, shard_num, last_vid, -1, max_received_by_sender);
+                    logged_ragged_trim[subgroup_id].emplace(shard_num, std::make_unique<RaggedTrim>(
+                            subgroup_id, shard_num, last_vid, -1, max_received_by_sender, last_persisted_version));
                 }
-                //operator[] is intentional: default-construct an inner std::map at subgroup_id
-                //Note that the inner map will only one entry, except on the restart leader where it will have one for every shard
-                logged_ragged_trim[subgroup_id].emplace(shard_num, std::move(ragged_trim));
             }  // if(subgroup_shard_ptr != curr_view->my_subgroups.end())
         }      // for(subgroup_index)
     }
@@ -95,14 +109,12 @@ RestartLeaderState::RestartLeaderState(std::unique_ptr<View> _curr_view, Restart
         longest_log_versions[subgroup].resize(curr_view->subgroup_shard_views[subgroup].size(), 0);
         nodes_with_longest_log[subgroup].resize(curr_view->subgroup_shard_views[subgroup].size(), -1);
     }
-    //Initialize longest_logs with the RaggedTrims known locally -
-    //this node will only have RaggedTrims for subgroups it belongs to
+    //Initialize longest_logs with the logs that this node has
     for(const auto& subgroup_map_pair : restart_state.logged_ragged_trim) {
         for(const auto& shard_and_trim : subgroup_map_pair.second) {
+            if(shard_and_trim.second->log_version == persistent::INVALID_VERSION) continue;
             nodes_with_longest_log[subgroup_map_pair.first][shard_and_trim.first] = my_id;
-            longest_log_versions[subgroup_map_pair.first][shard_and_trim.first]
-                    = RestartState::ragged_trim_to_latest_version(shard_and_trim.second->vid,
-                                                                  shard_and_trim.second->max_received_by_sender);
+            longest_log_versions[subgroup_map_pair.first][shard_and_trim.first] = shard_and_trim.second->log_version;
             dbg_trace(vm_logger, "Latest logged persistent version for subgroup {}, shard {} initialized to {}",
                       subgroup_map_pair.first, shard_and_trim.first, longest_log_versions[subgroup_map_pair.first][shard_and_trim.first]);
         }
@@ -225,7 +237,7 @@ bool RestartLeaderState::receive_joiner_logs(const node_id_t& joiner_id, tcp::so
         for(auto& subgroup_to_map : restart_state.logged_ragged_trim) {
             auto trim_map_iterator = subgroup_to_map.second.begin();
             while(trim_map_iterator != subgroup_to_map.second.end()) {
-                if(trim_map_iterator->second->leader_id != -1) {
+                if(trim_map_iterator->second->ballot != -1) {
                     trim_map_iterator = subgroup_to_map.second.erase(trim_map_iterator);
                 } else {
                     ++trim_map_iterator;
@@ -260,36 +272,22 @@ bool RestartLeaderState::receive_joiner_logs(const node_id_t& joiner_id, tcp::so
         /* If the joining node has an obsolete View, we only care about the
          * "ragged trims" if they are actually longest-log records and from
          * a newer view than any ragged trims we have for this subgroup. */
-        if(client_view->vid < curr_view->vid && ragged_trim->leader_id != -1) {  //-1 means the RaggedTrim is a log report
+        if(client_view->vid < curr_view->vid && ragged_trim->ballot != -1) {  //-1 means the RaggedTrim is a log report
             continue;
         }
         /* Determine if this node might end up being the "restart leader" for its subgroup
          * because it has the longest log. Note that comparing log versions implicitly
          * compares VIDs, so a ragged trim from a newer View is always "longer" */
-        persistent::version_t ragged_trim_log_version = RestartState::ragged_trim_to_latest_version(ragged_trim->vid, ragged_trim->max_received_by_sender);
-        if(ragged_trim_log_version > longest_log_versions[ragged_trim->subgroup_id][ragged_trim->shard_num]) {
+        const subgroup_id_t subgroup = ragged_trim->subgroup_id;
+        const uint32_t shard = ragged_trim->shard_num;
+        if(ragged_trim->log_version > longest_log_versions[subgroup][shard]) {
             dbg_trace(vm_logger, "Latest logged persistent version for subgroup {}, shard {} is now {}, which is at node {}",
-                      ragged_trim->subgroup_id, ragged_trim->shard_num, ragged_trim_log_version, joiner_id);
-            longest_log_versions[ragged_trim->subgroup_id][ragged_trim->shard_num] = ragged_trim_log_version;
-            nodes_with_longest_log[ragged_trim->subgroup_id][ragged_trim->shard_num] = joiner_id;
+                      subgroup, shard, ragged_trim->log_version, joiner_id);
+            longest_log_versions[subgroup][shard] = ragged_trim->log_version;
+            nodes_with_longest_log[subgroup][shard] = joiner_id;
         }
-        if(client_view->vid <= curr_view->vid) {
-            //In both of these cases, only keep the ragged trim if it is newer than anything we have
-            auto existing_ragged_trim = restart_state.logged_ragged_trim[ragged_trim->subgroup_id].find(ragged_trim->shard_num);
-            if(existing_ragged_trim == restart_state.logged_ragged_trim[ragged_trim->subgroup_id].end()) {
-                dbg_trace(vm_logger, "Adding node {}'s ragged trim to map, because we don't have one for shard ({}, {})",
-                          joiner_id, ragged_trim->subgroup_id, ragged_trim->shard_num);
-                //operator[] is intentional: Default-construct an inner std::map if one doesn't exist at this ID
-                restart_state.logged_ragged_trim[ragged_trim->subgroup_id].emplace(ragged_trim->shard_num,
-                                                                                   std::move(ragged_trim));
-            } else if(existing_ragged_trim->second->vid <= ragged_trim->vid) {
-                existing_ragged_trim->second = std::move(ragged_trim);
-            }
-        } else {
-            //The client had a newer View, so accept everything it sends
-            restart_state.logged_ragged_trim[ragged_trim->subgroup_id].emplace(ragged_trim->shard_num,
-                                                                               std::move(ragged_trim));
-        }
+        auto& best = restart_state.logged_ragged_trim[subgroup][shard];
+        if(!best || ragged_trim->supersedes(*best)) best = std::move(ragged_trim);
     }
     //Replace curr_view if the client's view was newer
     if(client_view->vid > curr_view->vid) {

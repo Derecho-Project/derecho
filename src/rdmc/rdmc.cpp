@@ -20,6 +20,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -84,16 +85,30 @@ bool create_group(uint16_t group_number, std::vector<uint32_t> members,
     auto g = make_shared<polling_group>(group_number, block_size, members,
                                         member_index, incoming_upcall, callback,
                                         unique_ptr<schedule>(send_schedule));
-    auto p = groups.emplace(group_number, std::move(g));
-    return p.second;
+    // Keep a group that lacks a member until the view ends. The others may still
+    // be using their connections to this node.
+    auto p = groups.emplace(group_number, g);
+    lock.unlock();
+    for(auto node : g->unreachable) failure_callback(node);
+    return p.second && g->unreachable.empty();
 }
 
 void destroy_group(uint16_t group_number) {
     if(shutdown_flag) return;
 
-    unique_lock<mutex> lock(groups_lock);
-    LOG_EVENT(group_number, -1, -1, "destroy_group");
-    groups.erase(group_number);
+    shared_ptr<group> doomed;
+    {
+        unique_lock<mutex> lock(groups_lock);
+        LOG_EVENT(group_number, -1, -1, "destroy_group");
+        auto it = groups.find(group_number);
+        if(it == groups.end()) return;
+        doomed = std::move(it->second);
+        groups.erase(it);
+    }
+    // The polling thread or a sender may still be inside the group, and its
+    // upcalls refer to buffers that the caller is about to use again.
+    *static_cast<polling_group*>(doomed.get())->stopping = true;
+    while(doomed.use_count() > 1) std::this_thread::yield();
 }
 void shutdown() {
     shutdown_flag = true;

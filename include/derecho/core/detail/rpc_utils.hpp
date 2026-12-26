@@ -884,14 +884,14 @@ public:
             promise_for_pending_map.set_exception(
                     std::make_exception_ptr(sender_removed_from_group_exception{}));
         } else {
+            std::lock_guard<std::mutex> promises_lock(reply_promises_are_ready_mutex);
             if(reply_promises.size() == 0) {
                 reply_promises = std::move(reply_promises_are_ready.get());
             }
             //Set exceptions for any nodes that have not yet responded
             for(auto& node_and_promise : reply_promises) {
                 std::lock_guard<std::mutex> lock(responded_nodes_mutex);
-                if(responded_nodes.find(node_and_promise.first)
-                   == responded_nodes.end()) {
+                if(responded_nodes.insert(node_and_promise.first).second) {
                     node_and_promise.second.set_exception(
                             std::make_exception_ptr(sender_removed_from_group_exception{}));
                 }
@@ -907,6 +907,7 @@ public:
      */
     void set_exception_for_removed_node(const node_id_t& removed_nid) {
         assert(map_fulfilled);
+        std::lock_guard<std::mutex> promises_lock(reply_promises_are_ready_mutex);
         if(reply_promises.size() == 0) {
             reply_promises = std::move(reply_promises_are_ready.get());
         }
@@ -929,7 +930,8 @@ public:
         std::lock_guard<std::mutex> lock(reply_promises_are_ready_mutex);
         {
             std::lock_guard<std::mutex> lock(responded_nodes_mutex);
-            responded_nodes.insert(nid);
+            //A reply can arrive after this node gave up on it in a view change
+            if(!responded_nodes.insert(nid).second) return;
         }
         if(reply_promises.size() == 0) {
             dbg_trace(RpcLoggerPtr::get(), "PendingResults<{}>::set_value about to wait on reply_promises_are_ready", typeid(Ret).name());
@@ -945,9 +947,10 @@ public:
      * @param e The exception_ptr that the RPC function call returned
      */
     void set_exception(const node_id_t& nid, const std::exception_ptr e) {
+        std::lock_guard<std::mutex> promises_lock(reply_promises_are_ready_mutex);
         {
             std::lock_guard<std::mutex> lock(responded_nodes_mutex);
-            responded_nodes.insert(nid);
+            if(!responded_nodes.insert(nid).second) return;
         }
         if(reply_promises.size() == 0) {
             reply_promises = std::move(reply_promises_are_ready.get());

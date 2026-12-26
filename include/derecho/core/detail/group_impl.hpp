@@ -223,9 +223,9 @@ Group<ReplicatedTypes...>::Group(const UserMessageCallbacks& callbacks,
                                                         old_shard_leaders, in_total_restart);
         if(in_total_restart) {
             view_manager.truncate_logs();
-            view_manager.send_logs();
         }
-        receive_objects(subgroups_and_leaders_to_receive);
+        view_manager.transfer_state(view_manager.get_current_or_restart_view().get(), old_shard_leaders,
+                                    subgroups_and_leaders_to_receive, in_total_restart, false);
         if(view_manager.is_starting_leader()) {
             if(in_total_restart) {
                 bool leader_has_quorum = true;
@@ -415,7 +415,7 @@ void Group<ReplicatedTypes...>::set_up_components() {
                                                            const vector_int64_2d& old_shard_leaders) {
         std::set<std::pair<subgroup_id_t, node_id_t>> subgroups_and_leaders
                 = construct_objects<ReplicatedTypes...>(view, old_shard_leaders, false);
-        receive_objects(subgroups_and_leaders);
+        view_manager.transfer_state(view, old_shard_leaders, subgroups_and_leaders, false, false);
     });
 }
 
@@ -504,37 +504,6 @@ ShardIterator<SubgroupType> Group<ReplicatedTypes...>::get_shard_iterator(uint32
     } catch(std::out_of_range& ex) {
         throw invalid_subgroup_exception("No PeerCaller exists for the requested subgroup; this node may be a member of the subgroup");
     }
-}
-
-template <typename... ReplicatedTypes>
-void Group<ReplicatedTypes...>::receive_objects(const std::set<std::pair<subgroup_id_t, node_id_t>>& subgroups_and_leaders) {
-    // This will receive one object from each shard leader in ascending order of subgroup ID
-    for(const auto& subgroup_and_leader : subgroups_and_leaders) {
-        LockedReference<std::unique_lock<std::mutex>, tcp::socket> leader_socket
-                = view_manager.get_transfer_socket(subgroup_and_leader.second);
-        ReplicatedObject* subgroup_object = objects_by_subgroup_id.at(subgroup_and_leader.first);
-        try {
-            if(subgroup_object->is_persistent()) {
-                persistent::version_t log_tail_length = subgroup_object->get_minimum_latest_persisted_version();
-                dbg_default_debug("Sending log tail length of {} for subgroup {} to node {}.",
-                                  log_tail_length, subgroup_and_leader.first, subgroup_and_leader.second);
-                leader_socket.get().write(log_tail_length);
-            }
-            dbg_default_debug("Receiving Replicated Object state for subgroup {} from node {}",
-                              subgroup_and_leader.first, subgroup_and_leader.second);
-            std::size_t buffer_size;
-            leader_socket.get().read(buffer_size);
-            std::unique_ptr<uint8_t[]> buffer = std::make_unique<uint8_t[]>(buffer_size);
-            leader_socket.get().read(buffer.get(), buffer_size);
-            dbg_default_trace("Deserializing Replicated Object from buffer of size {}", buffer_size);
-            subgroup_object->receive_object(buffer.get());
-        } catch(tcp::socket_error& e) {
-            // Convert socket exceptions to a more readable error message, since this will cause a crash
-            throw derecho_exception("Fatal error: Node " + std::to_string(subgroup_and_leader.second) + " failed during state transfer!");
-        }
-    }
-
-    dbg_default_debug("Done receiving all Replicated Objects from subgroup leaders {}", subgroups_and_leaders.empty() ? "(there were none to receive)" : "");
 }
 
 template <typename... ReplicatedTypes>
