@@ -168,7 +168,7 @@ void SST<DerivedSST>::put_with_completion(const std::vector<uint32_t> receiver_r
 #ifdef USE_VERBS_API
     verbs_sender_ctxt ce_ctxt[receiver_ranks.size()];
 #else
-    lf_completion_entry_ctxt ce_ctxt[receiver_ranks.size()];
+    lf_completion_entry_ctxt ce_ctxt[num_members];
 #endif
     for(auto index : receiver_ranks) {
         // don't write to yourself or a frozen row

@@ -927,10 +927,10 @@ void MulticastGroup::update_min_persisted_num(subgroup_id_t subgroup_num, const 
     std::lock_guard<std::recursive_mutex> lock(msg_state_mtx);
     // compute the min of the persisted_num
     persistent::version_t min_persisted_num
-            = sst.persisted_num[node_id_to_sst_index.at(subgroup_settings.members[0])][subgroup_num];
+            = __atomic_load_n(&sst.persisted_num[node_id_to_sst_index.at(subgroup_settings.members[0])][subgroup_num], __ATOMIC_ACQUIRE);
     for(uint32_t i = 1; i < num_shard_members; ++i) {
-        persistent::version_t persisted_num_copy = sst.persisted_num[node_id_to_sst_index.at(subgroup_settings.members[i])]
-                                                                    [subgroup_num];
+        persistent::version_t persisted_num_copy = __atomic_load_n(
+                &sst.persisted_num[node_id_to_sst_index.at(subgroup_settings.members[i])][subgroup_num], __ATOMIC_ACQUIRE);
         min_persisted_num = std::min(min_persisted_num, persisted_num_copy);
     }
     // callbacks
@@ -1254,9 +1254,9 @@ void MulticastGroup::check_failures_loop() {
                     auto members = p.second.members;
                     auto sst_indices = get_shard_sst_indices(subgroup_num);
                     // clean up timestamps of persisted messages
-                    auto min_persisted_num = sst->persisted_num[member_index][subgroup_num];
+                    auto min_persisted_num = __atomic_load_n(&sst->persisted_num[member_index][subgroup_num], __ATOMIC_ACQUIRE);
                     for(auto i : sst_indices) {
-                        persistent::version_t persisted_num_copy = sst->persisted_num[i][subgroup_num];
+                        persistent::version_t persisted_num_copy = __atomic_load_n(&sst->persisted_num[i][subgroup_num], __ATOMIC_ACQUIRE);
                         min_persisted_num = std::min(min_persisted_num, persisted_num_copy);
                     }
                     while(!pending_persistence[subgroup_num].empty() && pending_persistence[subgroup_num].begin()->first <= min_persisted_num) {

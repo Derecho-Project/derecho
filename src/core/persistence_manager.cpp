@@ -190,7 +190,7 @@ void PersistenceManager::handle_persist_request(subgroup_id_t subgroup_id, persi
                            subgroup_id);
         }
         // Update persisted_num in SST
-        gmssst::set(Vc.gmsSST->persisted_num[Vc.gmsSST->get_local_index()][subgroup_id], persisted_version);
+        __atomic_store_n(&Vc.gmsSST->persisted_num[Vc.gmsSST->get_local_index()][subgroup_id], persisted_version, __ATOMIC_RELEASE);
         Vc.gmsSST->put(Vc.multicast_group->get_shard_sst_indices(subgroup_id),
                        Vc.gmsSST->persisted_num,
                        subgroup_id);

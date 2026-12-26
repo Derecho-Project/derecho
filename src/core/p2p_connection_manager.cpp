@@ -19,7 +19,7 @@ P2PConnectionManager::P2PConnectionManager(const P2PParams params)
         : my_node_id(params.my_node_id),
           rpc_logger(spdlog::get(LoggerFactory::RPC_LOGGER_NAME)),
           p2p_connections(derecho::getConfUInt32(derecho::Conf::DERECHO_MAX_NODE_ID)),
-          active_p2p_connections(new char[derecho::getConfUInt32(derecho::Conf::DERECHO_MAX_NODE_ID)]),
+          active_p2p_connections(new std::atomic<bool>[derecho::getConfUInt32(derecho::Conf::DERECHO_MAX_NODE_ID)]),
           failure_upcall(params.failure_upcall) {
     // HARD-CODED. Adding another request type will break this
 

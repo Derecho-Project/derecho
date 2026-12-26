@@ -97,7 +97,7 @@ public:
 };
 #define LF_CONFIG_FILE "rdma.cfg"
 #define LF_USE_VADDR ((g_ctxt.fi->domain_attr->mr_mode) & (FI_MR_VIRT_ADDR | FI_MR_BASIC))
-static bool shutdown = false;
+static std::atomic<bool> shutdown{false};
 std::thread polling_thread;
 
 // Aligned real pointers are even. An odd opaque cookie never points to the
