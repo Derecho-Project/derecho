@@ -107,8 +107,18 @@ void destroy_group(uint16_t group_number) {
     }
     // The polling thread or a sender may still be inside the group, and its
     // upcalls refer to buffers that the caller is about to use again.
-    *static_cast<polling_group*>(doomed.get())->stopping = true;
+    static_cast<polling_group*>(doomed.get())->state->stopping = true;
     while(doomed.use_count() > 1) std::this_thread::yield();
+}
+std::set<uint32_t> broken_connections() {
+    std::set<uint32_t> peers;
+    unique_lock<mutex> lock(groups_lock);
+    for(const auto& entry : groups) {
+        auto& state = *static_cast<polling_group*>(entry.second.get())->state;
+        std::lock_guard<std::mutex> state_lock(state.mutex);
+        peers.insert(state.broken.begin(), state.broken.end());
+    }
+    return peers;
 }
 void shutdown() {
     shutdown_flag = true;

@@ -369,13 +369,16 @@ void endpoint::connect(size_t remote_index, bool is_lf_server,
  * stopped will never make room, so give up once it is gone or the view is ending.
  */
 template <typename Function, typename... Arguments>
-static void post(const char* description, uint32_t peer, const std::shared_ptr<std::atomic<bool>>& stopping,
+static void post(const char* description, uint32_t peer, const std::shared_ptr<group_state>& state,
                  Function function, Arguments... arguments) {
     ssize_t result;
     while((result = function(arguments...)) == -FI_EAGAIN) {
-        if((stopping && *stopping) || rdmc_connections->is_closed(peer)) return;
+        if((state && state->stopping) || rdmc_connections->is_closed(peer)) return;
     }
-    if(result) dbg_default_warn("{} to node {} failed: {}", description, peer, fi_strerror(-result));
+    if(result) {
+        dbg_default_warn("{} to node {} failed: {}", description, peer, fi_strerror(-result));
+        if(state) state->report_broken(peer);
+    }
 }
 
 bool endpoint::post_send(const memory_region& mr, size_t offset, size_t size,
@@ -397,7 +400,7 @@ bool endpoint::post_send(const memory_region& mr, size_t offset, size_t size,
     msg.context = (void*)(wr_id | ((uint64_t)*type.tag << type.shift_bits) | ((uint64_t)RDMA_OP_SEND) << OP_BITS_SHIFT);
     msg.data = immediate;
 
-    post("fi_sendmsg()", peer, stopping,
+    post("fi_sendmsg()", peer, state,
          fi_sendmsg, ep.get(), &msg, FI_COMPLETION | FI_REMOTE_CQ_DATA);
     return true;
 }
@@ -419,7 +422,7 @@ bool endpoint::post_recv(const memory_region& mr, size_t offset, size_t size,
     msg.addr = 0;
     msg.context = (void*)(wr_id | ((uint64_t)*type.tag << type.shift_bits) | ((uint64_t)RDMA_OP_RECV) << OP_BITS_SHIFT);
 
-    post("fi_recvmsg()", peer, stopping,
+    post("fi_recvmsg()", peer, state,
          fi_recvmsg, ep.get(), &msg, FI_COMPLETION);
     return true;
 }
@@ -432,7 +435,7 @@ bool endpoint::post_empty_send(uint64_t wr_id, uint32_t immediate,
     msg.context = (void*)(wr_id | ((uint64_t)*type.tag << type.shift_bits) | ((uint64_t)RDMA_OP_SEND) << OP_BITS_SHIFT);
     msg.data = immediate;
 
-    post("fi_sendmsg()", peer, stopping,
+    post("fi_sendmsg()", peer, state,
          fi_sendmsg, ep.get(), &msg, FI_COMPLETION | FI_REMOTE_CQ_DATA);
     return true;
 }
@@ -443,7 +446,7 @@ bool endpoint::post_empty_recv(uint64_t wr_id, const message_type& type) {
     memset(&msg, 0, sizeof(msg));
     msg.context = (void*)(wr_id | ((uint64_t)*type.tag << type.shift_bits) | ((uint64_t)RDMA_OP_RECV) << OP_BITS_SHIFT);
 
-    post("fi_recvmsg()", peer, stopping,
+    post("fi_recvmsg()", peer, state,
          fi_recvmsg, ep.get(), &msg, FI_COMPLETION);
     return true;
 }
@@ -482,7 +485,7 @@ bool endpoint::post_write(const memory_region& mr, size_t offset, size_t size,
     msg.rma_iov_count = 1;
     msg.context = (void*)(wr_id | ((uint64_t)*type.tag << type.shift_bits) | ((uint64_t)RDMA_OP_WRITE) << OP_BITS_SHIFT);
 
-    post("fi_writemsg()", peer, stopping,
+    post("fi_writemsg()", peer, state,
          fi_writemsg, ep.get(), &msg, FI_COMPLETION);
 
     return true;
@@ -547,6 +550,12 @@ namespace impl {
 /**
  * Adds a node to the group via tcp
  */
+static std::function<void(uint64_t)> error_handler;
+void lf_set_error_handler(std::function<void(uint64_t)> handler) {
+    std::lock_guard<std::mutex> l(completion_handlers_mutex);
+    error_handler = std::move(handler);
+}
+
 void lf_set_failure_check(std::function<bool(uint32_t)> check) {
     peer_failed = std::move(check);
 }
@@ -607,7 +616,7 @@ static void polling_loop() {
         }
 
         if(num_completions < 0) {
-            struct fi_cq_err_entry err_entry;
+            struct fi_cq_err_entry err_entry{};
             fi_cq_readerr(g_ctxt.cq,  &err_entry, 0);
             if (err_entry.err == FI_ECANCELED) {
                 // endpoint has been destructed already.
@@ -615,6 +624,9 @@ static void polling_loop() {
             }
             // Usual when a member dies, or closes its groups first in a view change.
             dbg_default_warn("RDMC operation failed: {}", fi_strerror(err_entry.err));
+            std::lock_guard<std::mutex> l(completion_handlers_mutex);
+            if(error_handler && err_entry.op_context) error_handler((uint64_t)err_entry.op_context & 0x0000ffffffffffffull);
+            continue;
         }
 
         std::lock_guard<std::mutex> l(completion_handlers_mutex);

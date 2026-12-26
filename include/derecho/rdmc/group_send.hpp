@@ -2,10 +2,10 @@
 #ifndef GROUP_SEND_HPP
 #define GROUP_SEND_HPP
 
-#include <atomic>
 #include <derecho/config.h>
 #include <derecho/rdmc/rdmc.hpp>
 #include "detail/schedule.hpp"
+#include "detail/util.hpp"
 
 #ifdef USE_VERBS_API
     #include "detail/verbs_helper.hpp"
@@ -103,8 +103,10 @@ private:
 public:
     /** Members that failed before this group was connected. If any did, it cannot be used. */
     vector<uint32_t> unreachable;
-    /** Set to end every wait inside this group, before it is destroyed. */
-    std::shared_ptr<std::atomic<bool>> stopping = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<rdma::group_state> state = std::make_shared<rdma::group_state>();
+    void report_broken(uint32_t neighbor) {
+        if(neighbor < members.size()) state->report_broken(members[neighbor]);
+    }
     static void initialize_message_types();
 
     polling_group(uint16_t group_number, size_t block_size,

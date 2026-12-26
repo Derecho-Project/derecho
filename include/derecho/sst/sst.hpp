@@ -336,6 +336,9 @@ public:
     /** Syncs with a subset of the members */
     void sync_with_members(std::vector<uint32_t> row_indices) const;
 
+    /** True if this node has reported that the row's owner failed. */
+    bool is_frozen(uint32_t row_index) const { return row_is_frozen[row_index]; }
+
     /** Marks a row as frozen, so it will no longer update, and its corresponding
      * node will not receive writes. */
     void freeze(uint32_t row_index);

@@ -1282,6 +1282,9 @@ const persistent::version_t MulticastGroup::get_global_verified_frontier(uint32_
 
 void MulticastGroup::check_failures_loop() {
     pthread_setname_np(pthread_self(), "timeout_thread");
+    using Clock = std::chrono::steady_clock;
+    std::map<uint32_t, Clock::time_point> broken_since;
+    const auto limit = std::chrono::seconds(5);
     while(!thread_shutdown) {
         std::this_thread::sleep_for(std::chrono::milliseconds(sender_timeout));
         // Once the view ends, members that have moved on close its connections.
@@ -1317,6 +1320,28 @@ void MulticastGroup::check_failures_loop() {
             if(thread_shutdown) break;
             sst->put_with_completion((uint8_t*)std::addressof(sst->local_stability_frontier[0][0]) - sst->getBaseAddress(),
                                      sizeof(sst->local_stability_frontier[0][0]) * sst->local_stability_frontier.size());
+
+            const auto now = Clock::now();
+            // Without RDMC to one peer, large messages would wait for ever.
+            const auto broken = rdmc::broken_connections();
+            for(auto it = broken_since.begin(); it != broken_since.end();) {
+                it = broken.count(it->first) ? std::next(it) : broken_since.erase(it);
+            }
+            std::vector<uint32_t> lost_rows;
+            int lost_connections = 0;
+            for(const uint32_t peer : broken) {
+                const auto row = node_id_to_sst_index.find(peer);
+                if(row == node_id_to_sst_index.end() || sst->rip[row->second] || sst->is_frozen(row->second)) continue;
+                const auto elapsed = now - broken_since.emplace(peer, now).first->second;
+                // Both ends usually see the failure. One must report it first, or they would remove each other.
+                if(elapsed >= (row->second > member_index ? limit : 2 * limit)) lost_rows.push_back(row->second);
+                if(elapsed >= limit) ++lost_connections;
+            }
+            if(lost_connections > 1) {
+                throw derecho_exception("This node has lost its RDMC connections to several live members.  Node "
+                                        + std::to_string(members[member_index]) + " terminating.");
+            }
+            for(const uint32_t row : lost_rows) sst->freeze(row);
         }
     }
 }
