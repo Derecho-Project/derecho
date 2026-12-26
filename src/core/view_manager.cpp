@@ -174,6 +174,10 @@ bool ViewManager::restart_to_initial_view() {
 
     bool got_initial_view = false;
     while(!got_initial_view) {
+        // A failed prepare/commit can re-enter here after the last candidate.
+        if(restart_state->num_leader_failures >= restart_state->restart_leader_ips.size()
+           || restart_state->num_leader_failures >= restart_state->restart_leader_ports.size())
+            throw derecho_exception("No configured restart leader remains.");
         //Determine if I am the current restart leader
         if(my_ip == restart_state->restart_leader_ips[restart_state->num_leader_failures]
            && my_gms_port == restart_state->restart_leader_ports[restart_state->num_leader_failures]) {
