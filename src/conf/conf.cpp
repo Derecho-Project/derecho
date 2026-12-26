@@ -325,7 +325,7 @@ std::vector<std::string> split_string(const std::string& str, const std::string&
     std::size_t lastpos = 0;
     std::size_t nextpos = 0;
     while((nextpos = str.find(delimiter, lastpos)) != std::string::npos) {
-        result.emplace_back(str.substr(lastpos, nextpos));
+        result.emplace_back(str.substr(lastpos, nextpos - lastpos));
         lastpos = nextpos + delimiter.length();
     }
     result.emplace_back(str.substr(lastpos));
