@@ -315,6 +315,8 @@ void endpoint::connect(size_t remote_index, bool is_lf_server,
             fi_freeinfo(entry.info);
             crash_with_message("Failed to accept connection.\n");
         }
+        fi_freeinfo(entry.info);
+        entry.info = nullptr;
         nRead = fi_eq_sread(this->eq.get(), &event, &entry, sizeof(entry), -1, 0);
         if(nRead != sizeof(entry)) {
             crash_with_message("failed to connect remote. nRead=%ld.\n", nRead);

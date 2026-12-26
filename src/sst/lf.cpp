@@ -278,6 +278,8 @@ void _resources::connect_endpoint(bool is_lf_server) {
             fi_freeinfo(entry.info);
             crash_with_message("failed to accept connection.\n");
         }
+        fi_freeinfo(entry.info);
+        entry.info = nullptr;
         nRead = fi_eq_sread(this->eq, &event, &entry, sizeof(entry), -1, 0);
         if(nRead != sizeof(entry)) {
             dbg_error(sst_logger, "server failed to connect remote.");
