@@ -239,7 +239,7 @@ std::size_t bytes_size(const std::vector<T>& v) {
             static const auto typenonce_size = bytes_size(
                     type_name<std::vector<T>>());) if(std::is_pod<T>::value) return v
                             .size()
-                    * bytes_size(v.back())
+                    * (v.empty() ? 0 : bytes_size(v.back()))
             + sizeof(int) whenmutilsdebug(+typenonce_size);
     else {
         int accum = 0;
@@ -873,6 +873,7 @@ void post_object(const std::function<void(uint8_t const* const, std::size_t)>& c
     whenmutilsdebug(post_object(f, type_name<std::vector<T>>());) int size = vec.size();
     consumer((uint8_t*)&size, sizeof(size));
     if(std::is_pod<T>::value) {
+        if(vec.empty()) return;
         std::size_t size = vec.size() * bytes_size(vec.back());
         consumer((uint8_t*)vec.data(), size);
     } else {
