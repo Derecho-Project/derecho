@@ -179,6 +179,9 @@ void SST<DerivedSST>::put_with_completion(const std::vector<uint32_t> receiver_r
         ce_ctxt[index].set_remote_id(res_vec[index]->remote_id);
         ce_ctxt[index].set_ce_idx(ce_idx);
         dbg_trace(sst_logger, "Created a CE context for write to row {}: {:p} -> {{ {}, {}, {} }}", index, static_cast<void*>(&ce_ctxt[index]), ce_ctxt[index].ce_idx(), ce_ctxt[index].remote_id(), ce_ctxt[index].is_managed());
+#ifndef USE_VERBS_API
+        ce_ctxt[index].arm_write();
+#endif
         res_vec[index]->post_remote_write_with_completion(&ce_ctxt[index], offset, size);
         posted_write_to[index] = true;
         num_writes_posted++;
@@ -199,13 +202,16 @@ void SST<DerivedSST>::put_with_completion(const std::vector<uint32_t> receiver_r
 
     // poll for a single completion for each write request submitted
     for(auto index : receiver_ranks) {
-        // didn't write to yourself or a frozen row
-        if(index == my_index || row_is_frozen[index]) {
+        if(!posted_write_to[index]) {
             continue;
         }
         std::optional<int32_t> result;
         while(true) {
+#ifdef USE_VERBS_API
             result = util::polling_data.get_completion_entry(tid,res_vec[index]->remote_id);
+#else
+            result = ce_ctxt[index].write_result();
+#endif
             if (result) {
                 break;
             }

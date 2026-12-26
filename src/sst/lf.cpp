@@ -99,6 +99,39 @@ public:
 #define LF_USE_VADDR ((g_ctxt.fi->domain_attr->mr_mode) & (FI_MR_VIRT_ADDR | FI_MR_BASIC))
 static bool shutdown = false;
 std::thread polling_thread;
+
+// Aligned real pointers are even. An odd opaque cookie never points to the
+// posting thread's stack and is never reused, including after a timeout.
+static std::mutex write_mutex;
+static std::map<uintptr_t, lf_completion_entry_ctxt*> writes;
+static uintptr_t next_write = 1;
+
+uintptr_t lf_completion_entry_ctxt::arm_write() {
+    std::lock_guard<std::mutex> guard(write_mutex);
+    if(token || next_write == UINTPTR_MAX) throw std::logic_error("invalid OFI write ticket");
+    token = next_write;
+    next_write += 2;
+    writes.emplace(token, this);
+    return token;
+}
+
+lf_completion_entry_ctxt::~lf_completion_entry_ctxt() {
+    if(!token) return;
+    std::lock_guard<std::mutex> guard(write_mutex);
+    writes.erase(token);
+}
+
+bool lf_completion_entry_ctxt::finish_write(void* context, int32_t result) {
+    const auto key = reinterpret_cast<uintptr_t>(context);
+    if(!(key & 1)) return false;
+    std::lock_guard<std::mutex> guard(write_mutex);
+    auto it = writes.find(key);
+    if(it != writes.end()) {
+        it->second->outcome.store(result, std::memory_order_release);
+        writes.erase(it);
+    }
+    return true;
+}
 tcp::tcp_connections* sst_connections;
 tcp::tcp_connections* external_client_connections;
 // singleton: global states
@@ -486,7 +519,7 @@ int _resources::post_remote_send(
         msg.addr = 0;  // not used for a connection endpoint
         msg.rma_iov = &rma_iov;
         msg.rma_iov_count = 1;
-        msg.context = (void*)ctxt;
+        msg.context = ctxt ? ctxt->write_context() : nullptr;
         msg.data = 0l;  // not used
 
         // dbg_trace(sst_logger, "{}:{} calling fi_writemsg/fi_readmsg with",__FILE__,__func__);
@@ -500,8 +533,11 @@ int _resources::post_remote_send(
             // View changes write their last updates, wait here, then run a TCP
             // barrier. By default this provider only reports that data was sent.
             if(completion && !strcmp(g_ctxt.fi->fabric_attr->prov_name, "tcp")) flags |= FI_DELIVERY_COMPLETE;
+            // Return ownership of small publication buffers before their next update.
+            if(!completion && msg_iov.iov_len <= g_ctxt.fi->tx_attr->inject_size) flags |= FI_INJECT;
             ret = retry_on_eagain_unless("fi_writemsg failed.", remote_has_failed,
                                          fi_writemsg, this->ep, &msg, flags);
+            if(ret && ctxt) lf_completion_entry_ctxt::finish_write(msg.context, -1);
         } else {  // read op==0
             ret = retry_on_eagain_unless("fi_readmsg failed.", remote_has_failed,
                                          fi_readmsg, this->ep, &msg, (completion) ? FI_COMPLETION : 0);
@@ -976,7 +1012,9 @@ void polling_loop() {
         if(shutdown) {
             break;
         }
-        if(ce.first != 0xFFFFFFFF) {
+        if(ce.first == 0xFFFFFFFF && ce.second.second == 1) {
+            last_time_ms = get_walltime() / INT64_1E6;
+        } else if(ce.first != 0xFFFFFFFF) {
             util::polling_data.insert_completion_entry(ce.first, ce.second);
 
             // update last time
@@ -1029,8 +1067,11 @@ std::pair<uint32_t, std::pair<int32_t, int32_t>> lf_poll_completion() {
     // not sure what to do when we cannot read entries off the CQ
     // this means that something is wrong with the local node
     if((poll_result < 0) && (poll_result != -FI_EAGAIN)) {
-        struct fi_cq_err_entry eentry;
-        fi_cq_readerr(g_ctxt.cq, &eentry, 0);
+        struct fi_cq_err_entry eentry{};
+        if(fi_cq_readerr(g_ctxt.cq, &eentry, 0) != 1)
+            crash_with_message("Unable to read OFI completion error");
+        if(lf_completion_entry_ctxt::finish_write(eentry.op_context, -1))
+            return {0xFFFFFFFFu, {0, -1}};
 
         dbg_error(g_ctxt.sst_logger, "fi_cq_readerr() read the following error entry:");
         if(eentry.op_context == NULL) {
@@ -1090,6 +1131,8 @@ std::pair<uint32_t, std::pair<int32_t, int32_t>> lf_poll_completion() {
         return {(uint32_t)0xFFFFFFFF, {0, -1}};  // we don't know who sent the message.
     }
     if(!shutdown) {
+        if(lf_completion_entry_ctxt::finish_write(entry.op_context, 1))
+            return {0xFFFFFFFFu, {0, 1}};
         lf_completion_entry_ctxt* ce_ctxt = (lf_completion_entry_ctxt*)entry.op_context;
         if(ce_ctxt == NULL) {
             dbg_debug(g_ctxt.sst_logger, "WEIRD: we get an entry with op_context = NULL.");
@@ -1175,6 +1218,8 @@ void lf_initialize(const std::map<node_id_t, std::pair<ip_addr_t, uint16_t>>& in
         crash_with_message("SST: failed to get an fi_info data structure.");
     }
 
+    if(g_ctxt.fi->mode & (FI_CONTEXT | FI_CONTEXT2))
+        crash_with_message("SST needs an OFI provider with opaque operation contexts");
     dbg_trace(logger, "going to use virtual address?{}", LF_USE_VADDR);
     fail_if_nonzero_retry_on_eagain("fi_fabric()", CRASH_ON_FAILURE,
                                     fi_fabric, g_ctxt.fi->fabric_attr, &(g_ctxt.fabric), nullptr);
