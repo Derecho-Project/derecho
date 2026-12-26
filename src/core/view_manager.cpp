@@ -975,6 +975,9 @@ void ViewManager::propose_changes(DerechoSST& gmsSST) {
     const int my_rank = curr_view->my_rank;
     bool done_with_joins = !has_pending_join();
     while(!done_with_joins || suspected_not_equal(gmsSST, last_suspected)) {
+        // Match new_suspicion and report_failure during collective Group::leave(true).
+        // A peer may publish self-suspicion before its RIP reaches this leader.
+        if(bSilent) return;
         //First, check for failures
         const std::vector<int> failed_ranks = process_suspicions(gmsSST);
         for(const int failed_rank : failed_ranks) {
