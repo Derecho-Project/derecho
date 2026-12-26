@@ -131,7 +131,11 @@ auto Replicated<T>::p2p_send(node_id_t dest_node, Args&&... args) const {
 template <typename T>
 template <rpc::FunctionTag tag, typename... Args>
 auto Replicated<T>::ordered_send(Args&&... args) {
+    // A view change can move this node to another shard. That replaces this object
+    // in place, so it can be used only while holding the lock.
+    std::shared_lock<std::shared_timed_mutex> view_read_lock(group_rpc_manager.view_manager.view_mutex);
     if(is_valid()) {
+        const uint32_t intended_shard = shard_num;
         size_t payload_size_for_multicast_send = wrapped_this->template get_size_for_ordered_send<rpc::to_internal_tag<false>(tag)>(std::forward<Args>(args)...);
 
         using Ret = typename std::remove_pointer<decltype(wrapped_this->template getReturnType<rpc::to_internal_tag<false>(tag)>(
@@ -156,8 +160,10 @@ auto Replicated<T>::ordered_send(Args&&... args) {
             pending_ptr = send_return_struct.pending;
         };
 
-        std::shared_lock<std::shared_timed_mutex> view_read_lock(group_rpc_manager.view_manager.view_mutex);
         group_rpc_manager.view_manager.view_change_cv.wait(view_read_lock, [&]() {
+            if(!is_valid() || shard_num != intended_shard) {
+                throw empty_reference_exception{"This node left the shard before the message was sent"};
+            }
             return group_rpc_manager.view_manager.curr_view
                     ->multicast_group->send(subgroup_id, payload_size_for_multicast_send, serializer, true);
         });

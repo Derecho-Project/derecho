@@ -320,14 +320,16 @@ std::set<std::pair<subgroup_id_t, node_id_t>> Group<ReplicatedTypes...>::constru
             if(std::find(members.begin(), members.end(), my_id) != members.end()) {
                 in_subgroup = true;
                 // This node may have been re-assigned from a different shard, in which
-                // case we should delete the old shard's object state
+                // case we should delete the old shard's object state. The empty object
+                // stays, because other threads may be waiting to use it.
                 auto old_object = replicated_objects.template get<FirstType>().find(subgroup_index);
-                if(old_object != replicated_objects.template get<FirstType>().end() && old_object->second.get_shard_num() != shard_num) {
+                if(old_object != replicated_objects.template get<FirstType>().end() && !old_object->second.is_retired()
+                   && old_object->second.get_shard_num() != shard_num) {
                     dbg_default_debug("Deleting old Replicated Object state for type {}; I was reassigned from shard {} to shard {}",
                                       typeid(FirstType).name(), old_object->second.get_shard_num(), shard_num);
                     // also erase from objects_by_subgroup_id
                     objects_by_subgroup_id.erase(subgroup_id);
-                    replicated_objects.template get<FirstType>().erase(old_object);
+                    Replicated<FirstType> discarded(std::move(old_object->second));
                 }
                 // Determine if there is existing state for this shard on another node
                 bool has_previous_leader = old_shard_leaders.size() > subgroup_id
@@ -335,24 +337,31 @@ std::set<std::pair<subgroup_id_t, node_id_t>> Group<ReplicatedTypes...>::constru
                                            && old_shard_leaders[subgroup_id][shard_num] > -1
                                            && old_shard_leaders[subgroup_id][shard_num] != my_id;
                 // If we don't have a Replicated<T> for this (type, subgroup index), we just became a member of the shard
-                if(replicated_objects.template get<FirstType>().count(subgroup_index) == 0) {
+                if(old_object == replicated_objects.template get<FirstType>().end() || old_object->second.is_retired()) {
                     dbg_default_debug("Constructing a Replicated Object for type {}, subgroup {}, shard {}",
                                       typeid(FirstType).name(), subgroup_id, shard_num);
                     if(has_previous_leader) {
                         subgroups_to_receive.emplace(subgroup_id, old_shard_leaders[subgroup_id][shard_num]);
                     }
+                    const auto store = [&](Replicated<FirstType>&& object) {
+                        if(old_object == replicated_objects.template get<FirstType>().end()) {
+                            replicated_objects.template get<FirstType>().emplace(subgroup_index, std::move(object));
+                        } else {
+                            Replicated<FirstType>* place = &old_object->second;
+                            place->~Replicated<FirstType>();
+                            new(place) Replicated<FirstType>(std::move(object));
+                        }
+                    };
                     if(has_previous_leader && !has_persistent_fields<FirstType>::value) {
                         /* Construct an "empty" Replicated<T>, since all of T's state will
                          * be received from the leader and there are no logs to update */
-                        replicated_objects.template get<FirstType>().emplace(
-                                subgroup_index, Replicated<FirstType>(subgroup_type_id, my_id,
-                                                                      subgroup_id, subgroup_index,
-                                                                      shard_num, rpc_manager, this));
+                        store(Replicated<FirstType>(subgroup_type_id, my_id,
+                                                    subgroup_id, subgroup_index,
+                                                    shard_num, rpc_manager, this));
                     } else {
-                        replicated_objects.template get<FirstType>().emplace(
-                                subgroup_index, Replicated<FirstType>(subgroup_type_id, my_id,
-                                                                      subgroup_id, subgroup_index, shard_num, rpc_manager,
-                                                                      factories.template get<FirstType>(), this));
+                        store(Replicated<FirstType>(subgroup_type_id, my_id,
+                                                    subgroup_id, subgroup_index, shard_num, rpc_manager,
+                                                    factories.template get<FirstType>(), this));
                     }
                     // Store a reference to the Replicated<T> just constructed
                     objects_by_subgroup_id.emplace(subgroup_id,
@@ -369,11 +378,11 @@ std::set<std::pair<subgroup_id_t, node_id_t>> Group<ReplicatedTypes...>::constru
         if(!in_subgroup) {
             // If we have a Replicated<T> for the subgroup, but we're no longer a member, delete it
             auto old_object = replicated_objects.template get<FirstType>().find(subgroup_index);
-            if(old_object != replicated_objects.template get<FirstType>().end()) {
+            if(old_object != replicated_objects.template get<FirstType>().end() && !old_object->second.is_retired()) {
                 dbg_default_debug("Deleting old Replicated Object state (of type {}) for subgroup {} because this node is no longer a member",
                                   typeid(FirstType).name(), subgroup_index);
                 objects_by_subgroup_id.erase(subgroup_id);
-                replicated_objects.template get<FirstType>().erase(old_object);
+                Replicated<FirstType> discarded(std::move(old_object->second));
             }
             // Create a PeerCaller for the subgroup if we don't already have one
             peer_callers.template get<FirstType>().emplace(
@@ -426,7 +435,7 @@ void Group<ReplicatedTypes...>::new_view_callback_per_type(const View& new_view)
     try {
         replicated_index_map<FirstType>& subgroup_map = replicated_objects.template get<FirstType>();
         for(auto& subgroup_map_entry : subgroup_map) {
-            subgroup_map_entry.second.new_view_callback(new_view);
+            if(!subgroup_map_entry.second.is_retired()) subgroup_map_entry.second.new_view_callback(new_view);
         }
     } catch(std::out_of_range&) {
         // Do nothing; FirstType wasn't in replicated_objects, so we don't have any objects to notify
@@ -447,10 +456,11 @@ Replicated<SubgroupType>& Group<ReplicatedTypes...>::get_subgroup(uint32_t subgr
         throw subgroup_provisioning_exception("View is inadequately provisioned because subgroup provisioning failed!");
     }
     try {
-        return replicated_objects.template get<SubgroupType>().at(subgroup_index);
+        auto& object = replicated_objects.template get<SubgroupType>().at(subgroup_index);
+        if(!object.is_retired()) return object;
     } catch(std::out_of_range& ex) {
-        throw invalid_subgroup_exception("Not a member of the requested subgroup.");
     }
+    throw invalid_subgroup_exception("Not a member of the requested subgroup.");
 }
 
 template <typename... ReplicatedTypes>
@@ -480,7 +490,8 @@ uint32_t Group<ReplicatedTypes...>::get_num_subgroups() {
     static_assert(contains<SubgroupType, ReplicatedTypes...>::value, "get_num_subgroups was called with a template parameter that did not match any subgroup type");
     // No need to ask view_manager. This avoids locking the view_mutex.
     try {
-        return replicated_objects.template get<SubgroupType>().size();
+        const auto& objects = replicated_objects.template get<SubgroupType>();
+        return std::count_if(objects.begin(), objects.end(), [](const auto& entry) { return !entry.second.is_retired(); });
     } catch(std::out_of_range& ex) {
         // The SubgroupType must either be in replicated_objects or peer_callers
         return peer_callers.template get<SubgroupType>().size();
