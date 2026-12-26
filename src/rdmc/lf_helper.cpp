@@ -134,6 +134,7 @@ static void default_context() {
     /** Set the completion format to contain additional context */
     g_ctxt.cq_attr.format = FI_CQ_FORMAT_DATA;
     /** Use a file descriptor as the wait object (see polling_loop)*/
+    g_ctxt.eq_attr.wait_obj = FI_WAIT_UNSPEC;
     g_ctxt.cq_attr.wait_obj = FI_WAIT_FD;
     /** Set the size of the local pep address */
     g_ctxt.pep_addr_len = max_lf_addr_size;
@@ -333,6 +334,7 @@ void endpoint::connect(size_t remote_index, bool is_lf_server,
         memcpy((void*)client_hints->dest_addr,
                (void*)remote_cm_data.pep_addr,
                (size_t)remote_cm_data.pep_addr_len);
+        client_hints->addr_format = g_ctxt.fi->addr_format;
         client_hints->dest_addrlen = remote_cm_data.pep_addr_len;
         fail_if_nonzero_retry_on_eagain(
                 "fi_getinfo() failed.", CRASH_ON_FAILURE,

@@ -134,6 +134,7 @@ static void default_context() {
     if(g_ctxt.cq_attr.format == FI_CQ_FORMAT_UNSPEC) {
         g_ctxt.cq_attr.format = FI_CQ_FORMAT_CONTEXT;
     }
+    g_ctxt.eq_attr.wait_obj = FI_WAIT_UNSPEC;
     g_ctxt.cq_attr.wait_obj = FI_WAIT_UNSPEC;
 
     g_ctxt.pep_addr_len = max_lf_addr_size;
@@ -300,6 +301,7 @@ void _resources::connect_endpoint(bool is_lf_server) {
         client_hints->dest_addr = crash_if_nullptr("failed to malloc address space for server pep.",
                                                    malloc, remote_cm_data.pep_addr_len);
         memcpy((void*)client_hints->dest_addr, (void*)remote_cm_data.pep_addr, (size_t)remote_cm_data.pep_addr_len);
+        client_hints->addr_format = g_ctxt.fi->addr_format;
         client_hints->dest_addrlen = remote_cm_data.pep_addr_len;
         dbg_trace(sst_logger, "calling fi_getinfo()");
         fail_if_nonzero_retry_on_eagain("fi_getinfo() failed.", CRASH_ON_FAILURE,
