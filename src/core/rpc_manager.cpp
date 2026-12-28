@@ -36,7 +36,12 @@ RPCManager::RPCManager(ViewManager& group_view_manager,
 }
 
 RPCManager::~RPCManager() {
-    thread_shutdown = true;
+    {
+        // The listener may not have started, if setting up the group failed.
+        std::lock_guard<std::mutex> lock(thread_start_mutex);
+        thread_shutdown = true;
+    }
+    thread_start_cv.notify_all();
     if(rpc_listener_thread.joinable()) {
         rpc_listener_thread.join();
     }
@@ -388,8 +393,10 @@ void RPCManager::notify_global_persistence_finished(subgroup_id_t subgroup_id, p
             if(view_manager.subgroup_is_signed(subgroup_id)) {
                 results_awaiting_signature[subgroup_id].emplace(*pending_results_iter);
             }
-            //If not, no need to put the pointer in completed_pending_results, since all the replicas have
-            //responded by now, and completed_pending_results is only used for set_exception_for_removed_node
+            //A replica that failed may not have responded. The next view callback will find it here.
+            if(!live_pending_results->all_responded()) {
+                completed_pending_results[subgroup_id].emplace_back(pending_results_iter->second);
+            }
         }
         pending_results_iter = results_awaiting_global_persistence[subgroup_id].erase(pending_results_iter);
     }
@@ -539,7 +546,8 @@ void RPCManager::p2p_receive_loop() {
 
     while(!thread_start) {
         std::unique_lock<std::mutex> lock(thread_start_mutex);
-        thread_start_cv.wait(lock, [this]() { return thread_start; });
+        thread_start_cv.wait(lock, [this]() { return thread_start || thread_shutdown; });
+        if(thread_shutdown) return;
     }
     dbg_debug(rpc_logger, "P2P listening thread started");
     // start the fifo worker thread

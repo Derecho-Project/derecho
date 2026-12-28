@@ -5,12 +5,30 @@
 #include <derecho/config.h>
 #include <derecho/utils/time.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
+
+namespace rdma {
+/** What an RDMC group shares with its connections. */
+struct group_state {
+    /** Set when the group is being destroyed, to end every wait inside it. */
+    std::atomic<bool> stopping{false};
+    std::mutex mutex;
+    /** Members whose connection has failed */
+    std::set<uint32_t> broken;
+
+    void report_broken(uint32_t member) {
+        std::lock_guard<std::mutex> lock(mutex);
+        broken.insert(member);
+    }
+};
+}  // namespace rdma
 
 template <class T, class U>
 size_t index_of(T container, U elem) {

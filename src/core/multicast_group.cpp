@@ -13,6 +13,7 @@
 #include <cassert>
 #include <chrono>
 #include <limits>
+#include <variant>
 #include <thread>
 
 namespace derecho {
@@ -53,6 +54,7 @@ MulticastGroup::MulticastGroup(
           next_sends(total_num_subgroups),
           committed_sst_index(total_num_subgroups, -1),
           num_nulls_queued(total_num_subgroups, 0),
+          last_versioned_message(total_num_subgroups, -1),
           first_null_index(total_num_subgroups, -1),
           pending_sends(total_num_subgroups),
           current_sends(total_num_subgroups),
@@ -124,6 +126,7 @@ MulticastGroup::MulticastGroup(
           next_sends(total_num_subgroups),
           committed_sst_index(total_num_subgroups, -1),
           num_nulls_queued(total_num_subgroups, 0),
+          last_versioned_message(total_num_subgroups, -1),
           first_null_index(total_num_subgroups, -1),
           pending_sends(total_num_subgroups),
           current_sends(total_num_subgroups),
@@ -155,22 +158,6 @@ MulticastGroup::MulticastGroup(
         node_id_to_sst_index[members[i]] = i;
     }
 
-    // Convience function that takes a msg from the old group and
-    // produces one suitable for this group.
-    auto convert_msg = [this](RDMCMessage& msg, subgroup_id_t subgroup_num) {
-        msg.sender_id = members[member_index];
-        msg.index = future_message_indices[subgroup_num]++;
-        return std::move(msg);
-    };
-
-    // Convience function that takes a msg from the old group and
-    // produces one suitable for this group.
-    auto convert_sst_msg = [this](SSTMessage& msg, subgroup_id_t subgroup_num) {
-        msg.sender_id = members[member_index];
-        msg.index = future_message_indices[subgroup_num]++;
-        return std::move(msg);
-    };
-
     for(const auto& p : subgroup_settings_by_id) {
         subgroup_id_t id = p.first;
         const SubgroupSettings& settings = p.second;
@@ -182,7 +169,7 @@ MulticastGroup::MulticastGroup(
 
     // Reclaim RDMCMessageBuffers from the old group, and supplement them with
     // additional if the group has grown.
-    std::lock_guard<std::recursive_mutex> lock(old_group.msg_state_mtx);
+    std::unique_lock<std::recursive_mutex> lock(old_group.msg_state_mtx);
     for(const auto& p : subgroup_settings_by_id) {
         const subgroup_id_t subgroup_num = p.first;
         const SubgroupSettings& settings = p.second;
@@ -199,23 +186,73 @@ MulticastGroup::MulticastGroup(
     }
     old_group.current_receives.clear();
 
-    // Assume that any locally stable messages failed. If we were the sender
-    // than re-attempt, otherwise discard. TODO: Presumably the ragged edge
-    // cleanup will want the chance to deliver some of these.
-    for(auto& p : old_group.locally_stable_rdmc_messages) {
-        if(p.second.size() == 0) {
-            continue;
+    // The ragged trim left out any message that some survivor lacks, which is
+    // usually a large one that was still being relayed, and everything sent
+    // after it. Nobody has delivered those. Send this node's own again, small
+    // and large, in their original order. RPCManager matches results to
+    // messages by that order.
+    for(const auto& p : subgroup_settings_by_id) {
+        const subgroup_id_t subgroup_num = p.first;
+        std::map<int32_t, std::variant<RDMCMessage, UnsentMessage>> unsent;
+        const auto keep = [&](RDMCMessage& msg) { unsent.emplace(msg.index, std::move(msg)); };
+        for(auto& entry : old_group.locally_stable_rdmc_messages[subgroup_num]) {
+            if(entry.second.sender_id == members[member_index]) {
+                keep(entry.second);
+            } else {
+                free_message_buffers[subgroup_num].push_back(std::move(entry.second.message_buffer));
+            }
+        }
+        if(old_group.current_sends.size() > subgroup_num && old_group.current_sends[subgroup_num]) {
+            keep(*old_group.current_sends[subgroup_num]);
+        }
+        if(old_group.pending_sends.size() > subgroup_num) {
+            for(auto& queue = old_group.pending_sends[subgroup_num]; !queue.empty(); queue.pop()) keep(queue.front());
+        }
+        for(const auto& entry : old_group.locally_stable_sst_messages[subgroup_num]) {
+            const SSTMessage& msg = entry.second;
+            if(msg.sender_id != members[member_index] || msg.size <= sizeof(header)) continue;
+            const uint8_t* data = const_cast<const uint8_t*>(msg.buf);
+            unsent.emplace(msg.index, UnsentMessage(data, data + msg.size));
+        }
+        for(auto& entry : old_group.unsent_sst_messages[subgroup_num]) {
+            const int32_t index = reinterpret_cast<const header*>(entry.data())->index;
+            unsent.emplace(index, std::move(entry));
         }
 
-        for(auto& q : p.second) {
-            if(q.second.sender_id == members[member_index]) {
-                pending_sends[p.first].push(convert_msg(q.second, p.first));
-            } else {
-                free_message_buffers[p.first].push_back(std::move(q.second.message_buffer));
+        const auto old_settings = old_group.subgroup_settings_map.find(subgroup_num);
+        const bool same_shard = old_settings != old_group.subgroup_settings_map.end()
+                                && old_settings->second.shard_num == p.second.shard_num;
+        for(auto& entry : unsent) {
+            RDMCMessage* large = std::get_if<RDMCMessage>(&entry.second);
+            if(!same_shard) {
+                // This node has moved to another shard, which must not get messages meant for the old one.
+                if(large) free_message_buffers[subgroup_num].push_back(std::move(large->message_buffer));
+                continue;
             }
+            const int32_t index = future_message_indices[subgroup_num]++;
+            header* h = reinterpret_cast<header*>(large ? large->message_buffer.buffer.get()
+                                                        : std::get<UnsentMessage>(entry.second).data());
+            h->index = index;
+            h->num_nulls = 0;
+            pending_message_timestamps[subgroup_num].insert(h->timestamp);
+            if(large) {
+                large->index = index;
+                pending_sends[subgroup_num].push(std::move(*large));
+            } else {
+                unsent_sst_messages[subgroup_num].push_back(std::move(std::get<UnsentMessage>(entry.second)));
+            }
+        }
+        for(auto& entry : old_group.non_persistent_messages[subgroup_num]) {
+            non_persistent_messages[subgroup_num].emplace(entry.first, std::move(entry.second));
+        }
+        for(auto& entry : old_group.non_persistent_sst_messages[subgroup_num]) {
+            non_persistent_sst_messages[subgroup_num].emplace(entry.first, std::move(entry.second));
         }
     }
     old_group.locally_stable_rdmc_messages.clear();
+    old_group.locally_stable_sst_messages.clear();
+    old_group.non_persistent_messages.clear();
+    old_group.non_persistent_sst_messages.clear();
 
     for(const auto& p : subgroup_settings_by_id) {
         subgroup_id_t id = p.first;
@@ -225,38 +262,8 @@ MulticastGroup::MulticastGroup(
             free_message_buffers[id].emplace_back(settings.profile.max_msg_size);
         }
     }
-
-    old_group.locally_stable_sst_messages.clear();
-
-    // Any messages that were being sent should be re-attempted.
-    for(const auto& p : subgroup_settings_by_id) {
-        auto subgroup_num = p.first;
-        if(old_group.current_sends.size() > subgroup_num && old_group.current_sends[subgroup_num]) {
-            pending_sends[subgroup_num].push(convert_msg(*old_group.current_sends[subgroup_num], subgroup_num));
-        }
-
-        if(old_group.pending_sends.size() > subgroup_num) {
-            while(!old_group.pending_sends[subgroup_num].empty()) {
-                pending_sends[subgroup_num].push(convert_msg(old_group.pending_sends[subgroup_num].front(), subgroup_num));
-                old_group.pending_sends[subgroup_num].pop();
-            }
-        }
-
-        if(old_group.next_sends.size() > subgroup_num && old_group.next_sends[subgroup_num]) {
-            next_sends[subgroup_num] = convert_msg(*old_group.next_sends[subgroup_num], subgroup_num);
-        }
-
-        for(auto& entry : old_group.non_persistent_messages[subgroup_num]) {
-            non_persistent_messages[subgroup_num].emplace(entry.first,
-                                                          convert_msg(entry.second, subgroup_num));
-        }
-        old_group.non_persistent_messages.clear();
-        for(auto& entry : old_group.non_persistent_sst_messages[subgroup_num]) {
-            non_persistent_sst_messages[subgroup_num].emplace(entry.first,
-                                                              convert_sst_msg(entry.second, subgroup_num));
-        }
-        old_group.non_persistent_sst_messages.clear();
-    }
+    // The old group's heartbeat needs this lock, and must go on while we connect.
+    lock.unlock();
 
     initialize_sst_row();
     bool no_member_failed = true;
@@ -278,6 +285,12 @@ MulticastGroup::MulticastGroup(
 }
 
 bool MulticastGroup::create_rdmc_sst_groups() {
+    // Every member creates the same groups in the same order, so one that finds
+    // a peer dead must still create the rest with the others.
+    bool created = true;
+    const auto on_failure = [this](std::optional<uint32_t> node) {
+        if(node) sst->freeze(node_id_to_sst_index.at(*node));
+    };
     for(const auto& p : subgroup_settings_map) {
         uint32_t subgroup_num = p.first;
         const SubgroupSettings& subgroup_settings = p.second;
@@ -290,6 +303,21 @@ bool MulticastGroup::create_rdmc_sst_groups() {
         sst_multicast_group_ptrs[subgroup_num] = std::make_unique<sst::multicast_group<DerechoSST>>(
                 sst, shard_sst_indices, subgroup_settings.profile.window_size, subgroup_settings.profile.sst_max_msg_size, subgroup_settings.senders,
                 subgroup_settings.num_received_offset, subgroup_settings.slot_offset, subgroup_settings.index_offset);
+
+        // Queue what the last view left unsent before any RDMC group exists,
+        // because receiving a message makes another thread queue nulls here. A
+        // view that starts with a failed member does not get this far. The next
+        // one will take the messages over.
+        {
+            std::lock_guard<std::recursive_mutex> lock(msg_state_mtx);
+            for(const UnsentMessage& msg : unsent_sst_messages[subgroup_num]) {
+                volatile uint8_t* slot = sst_multicast_group_ptrs[subgroup_num]->get_buffer(msg.size());
+                assert_always(slot);  // at most window_size were outstanding
+                std::memcpy(const_cast<uint8_t*>(slot), msg.data(), msg.size());
+                committed_sst_index[subgroup_num]++;
+            }
+            unsent_sst_messages[subgroup_num].clear();
+        }
 
         if(subgroup_settings.profile.max_msg_size > subgroup_settings.profile.sst_max_msg_size) {
             for(uint shard_rank = 0, sender_rank = -1; shard_rank < num_shard_members; ++shard_rank) {
@@ -435,12 +463,11 @@ bool MulticastGroup::create_rdmc_sst_groups() {
                                    assert_always(false);
                                    return {nullptr, 0};
                                },
-                               receive_handler_plus_notify,
-                               [](std::optional<uint32_t>) {})) {
-                        return false;
+                               receive_handler_plus_notify, on_failure)) {
+                        created = false;
                     }
                     subgroup_to_rdmc_group[subgroup_num] = rdmc_group_num_offset;
-                    rdmc_group_num_offset++;
+                    rdmc_groups.push_back(rdmc_group_num_offset++);
                 } else {
                     if(!rdmc::create_group(
                                rdmc_group_num_offset, rotated_shard_members, subgroup_settings.profile.block_size, subgroup_settings.profile.rdmc_send_algorithm,
@@ -462,15 +489,15 @@ bool MulticastGroup::create_rdmc_sst_groups() {
                                    assert(ret.mr->buffer != nullptr);
                                    return ret;
                                },
-                               rdmc_receive_handler, [](std::optional<uint32_t>) {})) {
-                        return false;
+                               rdmc_receive_handler, on_failure)) {
+                        created = false;
                     }
-                    rdmc_group_num_offset++;
+                    rdmc_groups.push_back(rdmc_group_num_offset++);
                 }
             }
         }
     }
-    return true;
+    return created;
 }
 
 void MulticastGroup::initialize_sst_row() {
@@ -555,6 +582,7 @@ bool MulticastGroup::version_message(RDMCMessage& msg, const subgroup_id_t& subg
         msg_ts_us = get_walltime() / INT64_1E3;
     }
     persistence_manager.make_version(subgroup_num, version, HLC{msg_ts_us, 0});
+    last_versioned_message[subgroup_num] = persistent::unpack_version<message_id_t>(version).second;
     return true;
 }
 
@@ -575,6 +603,7 @@ bool MulticastGroup::version_message(SSTMessage& msg, const subgroup_id_t& subgr
         msg_ts_us = get_walltime() / INT64_1E3;
     }
     persistence_manager.make_version(subgroup_num, version, HLC{msg_ts_us, 0});
+    last_versioned_message[subgroup_num] = persistent::unpack_version<message_id_t>(version).second;
     return true;
 }
 
@@ -922,16 +951,25 @@ void MulticastGroup::sst_send_trigger(subgroup_id_t subgroup_num, const Subgroup
     }
 }
 
+void MulticastGroup::finish_persistence(const std::vector<char>& failed) {
+    for(const auto& entry : subgroup_settings_map) {
+        const SubgroupSettings& settings = entry.second;
+        if(settings.mode == Mode::UNORDERED) continue;
+        update_min_persisted_num(entry.first, settings, settings.members.size(), *sst, &failed);
+    }
+}
+
 void MulticastGroup::update_min_persisted_num(subgroup_id_t subgroup_num, const SubgroupSettings& subgroup_settings,
-                                              uint32_t num_shard_members, DerechoSST& sst) {
-    std::lock_guard<std::recursive_mutex> lock(msg_state_mtx);
+                                              uint32_t num_shard_members, DerechoSST& sst,
+                                              const std::vector<char>* failed) {
+    // One predicate thread per SST; membership and rank indices are immutable here.
     // compute the min of the persisted_num
-    persistent::version_t min_persisted_num
-            = sst.persisted_num[node_id_to_sst_index.at(subgroup_settings.members[0])][subgroup_num];
-    for(uint32_t i = 1; i < num_shard_members; ++i) {
-        persistent::version_t persisted_num_copy = sst.persisted_num[node_id_to_sst_index.at(subgroup_settings.members[i])]
-                                                                    [subgroup_num];
-        min_persisted_num = std::min(min_persisted_num, persisted_num_copy);
+    persistent::version_t min_persisted_num = std::numeric_limits<persistent::version_t>::max();
+    for(uint32_t i = 0; i < num_shard_members; ++i) {
+        const uint32_t row = node_id_to_sst_index.at(subgroup_settings.members[i]);
+        if(failed && (*failed)[row]) continue;
+        const persistent::version_t persisted = __atomic_load_n(&sst.persisted_num[row][subgroup_num], __ATOMIC_ACQUIRE);
+        min_persisted_num = std::min(min_persisted_num, persisted);
     }
     // callbacks
     if(min_persisted_num > minimum_persisted_version[subgroup_num]->load(std::memory_order_relaxed)) {
@@ -1054,6 +1092,9 @@ void MulticastGroup::register_predicates() {
                     return true;
                 };
                 auto sender_trig = [=](DerechoSST& sst) {
+                    // The sender may have just found that it must wait and be
+                    // about to sleep. It holds this lock until it does.
+                    { std::lock_guard<std::recursive_mutex> lock(msg_state_mtx); }
                     sender_cv.notify_all();
                     next_message_to_deliver[subgroup_num]++;
                 };
@@ -1114,9 +1155,8 @@ void MulticastGroup::wedge() {
         handle_iter = persistence_pred_handles.erase(handle_iter);
     }
 
-    for(uint i = 0; i < num_members; ++i) {
-        rdmc::destroy_group(i + rdmc_group_num_offset);
-    }
+    for(const uint16_t group : rdmc_groups) rdmc::destroy_group(group);
+    rdmc_groups.clear();
 
     sender_cv.notify_all();
     if(sender_thread.joinable()) {
@@ -1183,6 +1223,7 @@ void MulticastGroup::send_loop() {
         sender_cv.wait(lock, should_wake);
         if(!thread_shutdown) {
             current_sends[subgroup_to_send] = std::move(pending_sends[subgroup_to_send].front());
+            pending_sends[subgroup_to_send].pop();
             dbg_default_trace("Calling send in subgroup {} on message {} from sender {}",
                               subgroup_to_send, current_sends[subgroup_to_send]->index, current_sends[subgroup_to_send]->sender_id);
             // make sure there are > 1 members before issuing RDMC send
@@ -1190,6 +1231,8 @@ void MulticastGroup::send_loop() {
                 if(!rdmc::send(subgroup_to_rdmc_group.at(subgroup_to_send),
                                current_sends[subgroup_to_send]->message_buffer.mr, 0,
                                current_sends[subgroup_to_send]->size)) {
+                    // The view is ending. The next one will send this message.
+                    if(thread_shutdown) return;
                     throw std::runtime_error("rdmc::send returned false");
                 }
             } else {
@@ -1197,7 +1240,6 @@ void MulticastGroup::send_loop() {
                 singleton_shard_receive_handlers.at(subgroup_to_send)(
                         current_sends[subgroup_to_send]->message_buffer.buffer.get(), current_sends[subgroup_to_send]->size);
             }
-            pending_sends[subgroup_to_send].pop();
         }
     }
 }
@@ -1240,8 +1282,14 @@ const persistent::version_t MulticastGroup::get_global_verified_frontier(uint32_
 
 void MulticastGroup::check_failures_loop() {
     pthread_setname_np(pthread_self(), "timeout_thread");
+    using Clock = std::chrono::steady_clock;
+    std::map<uint32_t, Clock::time_point> broken_since;
+    const auto limit = std::chrono::seconds(5);
     while(!thread_shutdown) {
         std::this_thread::sleep_for(std::chrono::milliseconds(sender_timeout));
+        // Once the view ends, members that have moved on close its connections.
+        // Writing to one of them would report a live member as failed.
+        if(thread_shutdown) break;
         if(sst) {
             {
                 std::unique_lock<std::recursive_mutex> lock(msg_state_mtx);
@@ -1251,9 +1299,9 @@ void MulticastGroup::check_failures_loop() {
                     auto members = p.second.members;
                     auto sst_indices = get_shard_sst_indices(subgroup_num);
                     // clean up timestamps of persisted messages
-                    auto min_persisted_num = sst->persisted_num[member_index][subgroup_num];
+                    auto min_persisted_num = __atomic_load_n(&sst->persisted_num[member_index][subgroup_num], __ATOMIC_ACQUIRE);
                     for(auto i : sst_indices) {
-                        persistent::version_t persisted_num_copy = sst->persisted_num[i][subgroup_num];
+                        persistent::version_t persisted_num_copy = __atomic_load_n(&sst->persisted_num[i][subgroup_num], __ATOMIC_ACQUIRE);
                         min_persisted_num = std::min(min_persisted_num, persisted_num_copy);
                     }
                     while(!pending_persistence[subgroup_num].empty() && pending_persistence[subgroup_num].begin()->first <= min_persisted_num) {
@@ -1269,8 +1317,31 @@ void MulticastGroup::check_failures_loop() {
                     }
                 }
             }
+            if(thread_shutdown) break;
             sst->put_with_completion((uint8_t*)std::addressof(sst->local_stability_frontier[0][0]) - sst->getBaseAddress(),
                                      sizeof(sst->local_stability_frontier[0][0]) * sst->local_stability_frontier.size());
+
+            const auto now = Clock::now();
+            // Without RDMC to one peer, large messages would wait for ever.
+            const auto broken = rdmc::broken_connections();
+            for(auto it = broken_since.begin(); it != broken_since.end();) {
+                it = broken.count(it->first) ? std::next(it) : broken_since.erase(it);
+            }
+            std::vector<uint32_t> lost_rows;
+            int lost_connections = 0;
+            for(const uint32_t peer : broken) {
+                const auto row = node_id_to_sst_index.find(peer);
+                if(row == node_id_to_sst_index.end() || sst->rip[row->second] || sst->is_frozen(row->second)) continue;
+                const auto elapsed = now - broken_since.emplace(peer, now).first->second;
+                // Both ends usually see the failure. One must report it first, or they would remove each other.
+                if(elapsed >= (row->second > member_index ? limit : 2 * limit)) lost_rows.push_back(row->second);
+                if(elapsed >= limit) ++lost_connections;
+            }
+            if(lost_connections > 1) {
+                throw derecho_exception("This node has lost its RDMC connections to several live members.  Node "
+                                        + std::to_string(members[member_index]) + " terminating.");
+            }
+            for(const uint32_t row : lost_rows) sst->freeze(row);
         }
     }
 }
@@ -1327,6 +1398,15 @@ void MulticastGroup::get_buffer_and_send_auto_null(subgroup_id_t subgroup_num) {
         }
         num_nulls_queued[subgroup_num]++;
     }
+}
+
+// A compressed header says "the next N messages are null". Once a real message
+// takes an index, later nulls no longer follow the queued ones directly, and
+// counting them together would make receivers skip the real message.
+// Send the queued nulls uncompressed instead. The caller holds msg_state_mtx.
+void MulticastGroup::end_null_run(subgroup_id_t subgroup_num) {
+    first_null_index[subgroup_num] = -1;
+    num_nulls_queued[subgroup_num] = 0;
 }
 
 uint8_t* MulticastGroup::get_sendbuffer_ptr(subgroup_id_t subgroup_num,
@@ -1399,6 +1479,7 @@ uint8_t* MulticastGroup::get_sendbuffer_ptr(subgroup_id_t subgroup_num,
 
         next_sends[subgroup_num] = std::move(msg);
         future_message_indices[subgroup_num]++;
+        end_null_run(subgroup_num);
 
         last_transfer_medium[subgroup_num] = true;
         return buf + sizeof(header);
@@ -1426,6 +1507,7 @@ uint8_t* MulticastGroup::get_sendbuffer_ptr(subgroup_id_t subgroup_num,
         ((header*)buf)->num_nulls = 0;
         ((header*)buf)->cooked_send = cooked_send;
         future_message_indices[subgroup_num]++;
+        end_null_run(subgroup_num);
         dbg_default_trace("Subgroup {}: get_sendbuffer_ptr increased future_message_indices to {}",
                           subgroup_num, future_message_indices[subgroup_num]);
 

@@ -25,6 +25,8 @@ private:
 public:
     LockedReference(T& real_reference, typename LockType::mutex_type& mutex)
             : reference(real_reference), lock(mutex) {}
+    LockedReference(T& real_reference, LockType&& held)
+            : reference(real_reference), lock(std::move(held)) {}
 
     T& get() {
         return reference;

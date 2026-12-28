@@ -217,9 +217,9 @@ private:
 
     /** Array with one entry for each row index, tracking whether the row is
      *  marked frozen (meaning its corresponding remote node has crashed). */
-    std::vector<bool> row_is_frozen;
+    std::vector<std::atomic<bool>> row_is_frozen;
     /** The number of rows that have been frozen. */
-    int num_frozen{0};
+    std::atomic<int> num_frozen{0};
     /** The function to call when a remote node appears to have failed. */
     failure_upcall_t failure_upcall;
     /** Mutex for failure detection and row freezing. */
@@ -262,6 +262,7 @@ public:
 
         std::iota(all_indices.begin(), all_indices.end(), 0);
 
+        for(auto& frozen : row_is_frozen) frozen.store(false, std::memory_order_relaxed);
         if(!params.already_failed.empty()) {
             assert(params.already_failed.size() == num_members);
             for(size_t index = 0; index < params.already_failed.size(); ++index) {
@@ -281,8 +282,21 @@ public:
     template <typename... Fields>
     void SSTInit(Fields&... fields) {
         //Initialize rows and set the "base" field of each SSTField
-        init_SSTFields(fields...);
+        SSTLayout(fields...);
+        SSTConnect();
+    }
 
+    /**
+     * The two halves of SSTInit. A subclass that gives its rows initial values
+     * must do so between them, because once a member has connected it can write
+     * to its row.
+     */
+    template <typename... Fields>
+    void SSTLayout(Fields&... fields) {
+        init_SSTFields(fields...);
+    }
+
+    void SSTConnect() {
         //Initialize res_vec with the correct offsets for each row
         unsigned int node_rank, sst_index;
         for(auto const& rank_index : members_by_id) {
@@ -300,6 +314,7 @@ public:
 #else  // use libfabric api by default
                 res_vec[sst_index] = std::make_unique<resources>(
                         node_rank, write_addr, read_addr, rowLen, rowLen, (my_node_id < node_rank));
+                if(!res_vec[sst_index]->is_connected()) freeze(sst_index);
 #endif
                 // update qp_num_to_index
                 // qp_num_to_index[res_vec[sst_index].get()->qp->qp_num] = sst_index;
@@ -320,6 +335,9 @@ public:
 
     /** Syncs with a subset of the members */
     void sync_with_members(std::vector<uint32_t> row_indices) const;
+
+    /** True if this node has reported that the row's owner failed. */
+    bool is_frozen(uint32_t row_index) const { return row_is_frozen[row_index]; }
 
     /** Marks a row as frozen, so it will no longer update, and its corresponding
      * node will not receive writes. */

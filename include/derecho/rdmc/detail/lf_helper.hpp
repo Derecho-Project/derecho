@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <derecho/core/derecho_type_definitions.hpp>
+#include <derecho/rdmc/detail/util.hpp>
 #include <derecho/utils/logger.hpp>
 
 #ifndef LF_VERSION
@@ -169,6 +170,9 @@ protected:
     /** Smart pointer for managing the endpoint */
     std::unique_ptr<fid_eq, std::function<void(fid_eq*)>> eq;
     std::unique_ptr<fid_ep, std::function<void(fid_ep*)>> ep;
+    uint32_t peer = 0;
+    /** Shared with the group that owns this endpoint, or null. */
+    std::shared_ptr<group_state> state;
 
     explicit endpoint() {}
 
@@ -176,6 +180,7 @@ protected:
 
 public:
     virtual ~endpoint();
+    void set_group_state(std::shared_ptr<group_state> group) { state = std::move(group); }
 
     /**
      * Constructor
@@ -303,6 +308,13 @@ public:
 namespace impl {
 bool lf_initialize(const std::map<uint32_t, std::pair<ip_addr_t, uint16_t>>& ip_addrs_and_ports,
                    uint32_t node_rank);
+/**
+ * Ends every wait for a peer once the check reports that it has failed. Setting
+ * up an endpoint then throws connection_broken. Call before lf_initialize.
+ */
+void lf_set_failure_check(std::function<bool(uint32_t)> check);
+/** Sets a function to call with the tag of each operation that fails after it was posted. */
+void lf_set_error_handler(std::function<void(uint64_t)> handler);
 bool lf_add_connection(uint32_t new_id, const std::pair<ip_addr_t, uint16_t>& new_ip_addr_and_port);
 bool lf_remove_connection(uint32_t node_id);
 void lf_destroy();

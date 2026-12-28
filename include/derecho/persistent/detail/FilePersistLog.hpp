@@ -239,26 +239,23 @@ public:
         // append() happens. TODO: any optimization to avoid the second
         // search?
         // WRLOCK for trim
+        FPL_PERS_LOCK;
         FPL_WRLOCK;
         idx = binarySearch<TKey>(keyGetter, key, m_currMetaHeader.fields.head, m_currMetaHeader.fields.tail);
         if(idx != INVALID_INDEX) {
             m_currMetaHeader.fields.head = (idx + 1);
-            FPL_PERS_LOCK;
             try {
                 persist(std::nullopt, true);
             } catch(std::exception& e) {
                 FPL_UNLOCK;
                 FPL_PERS_UNLOCK;
-                throw e;
+                throw;
             }
-            FPL_PERS_UNLOCK;
             //TODO:remove delete entries from the index. This is tricky because
             // HLC order and idex order does not agree with each other.
-        } else {
-            FPL_UNLOCK;
-            return;
         }
         FPL_UNLOCK;
+        FPL_PERS_UNLOCK;
     }
 
     /**

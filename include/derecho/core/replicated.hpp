@@ -235,8 +235,14 @@ public:
      * member of the subgroup that replicates T.
      */
     virtual bool is_valid() const {
-        return *user_object_ptr && true;
+        return user_object_ptr && *user_object_ptr;
     }
+
+    /**
+     * @return True if this node has left the shard. The object stays where it is
+     * because another thread may still be using a reference to it.
+     */
+    bool is_retired() const { return !wrapped_this; }
 
     /**
      * @return The subgroup_id of the subgroup containing this Replicated<T>

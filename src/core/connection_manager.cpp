@@ -4,14 +4,60 @@
 #include <cassert>
 #include <iostream>
 #include <set>
+#include <thread>
 
 namespace tcp {
+void tcp_connections::set_failure_check(std::function<bool(node_id_t)> check, std::chrono::milliseconds limit,
+                                        bool always_listening) {
+    std::lock_guard<std::mutex> lock(sockets_mutex);
+    peer_failed = std::move(check);
+    setup_limit = limit;
+    refusal_is_final = always_listening;
+    for(auto& entry : sockets) watch(entry.first);
+}
+
+void tcp_connections::watch(node_id_t other_id) {
+    if(peer_failed) sockets.at(other_id).set_give_up([this, other_id] { return peer_failed(other_id); });
+}
+
+socket* tcp_connections::find_socket(node_id_t node_id) {
+    std::lock_guard<std::mutex> lock(sockets_mutex);
+    const auto it = sockets.find(node_id);
+    return it == sockets.end() ? nullptr : &it->second;
+}
+
+bool tcp_connections::is_lost(node_id_t node_id) {
+    std::lock_guard<std::mutex> lock(sockets_mutex);
+    const auto it = sockets.find(node_id);
+    return it == sockets.end() || it->second.is_closed() || (peer_failed && peer_failed(node_id));
+}
+
+bool tcp_connections::is_closed(node_id_t node_id) {
+    std::unique_lock<std::mutex> lock(sockets_mutex, std::try_to_lock);
+    if(!lock) return false;
+    const auto it = sockets.find(node_id);
+    return it == sockets.end() || it->second.is_closed();
+}
+
 bool tcp_connections::add_connection(const node_id_t other_id,
                                      const std::pair<ip_addr_t, uint16_t>& other_ip_and_port) {
+    const auto deadline = std::chrono::steady_clock::now() + setup_limit;
+    const auto abandon = [&] { return peer_failed(other_id) || std::chrono::steady_clock::now() >= deadline; };
     if(other_id < my_id) {
         try {
-            sockets[other_id] = socket(other_ip_and_port.first, other_ip_and_port.second);
+            if(peer_failed) {
+                socket s;
+                while(const int error = s.try_connect(other_ip_and_port.first, other_ip_and_port.second, 200)) {
+                    if(abandon() || (refusal_is_final && error == ECONNREFUSED)) throw connection_failure(other_ip_and_port.first);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                sockets[other_id] = std::move(s);
+                sockets[other_id].set_give_up(abandon);
+            } else {
+                sockets[other_id] = socket(other_ip_and_port.first, other_ip_and_port.second);
+            }
         } catch(connection_failure&) {
+            sockets.erase(other_id);
             std::cerr << "WARNING: failed to connect to node " << other_id << " at "
                       << other_ip_and_port.first << ":" << other_ip_and_port.second << std::endl;
             return false;
@@ -36,16 +82,41 @@ bool tcp_connections::add_connection(const node_id_t other_id,
             sockets.erase(other_id);
             return false;
         }
+        sockets[other_id].set_give_up(nullptr);
+        watch(other_id);
         return true;
     } else if(other_id > my_id) {
         while(true) {
             try {
-                socket s = conn_listener->accept();
+                socket s;
+                if(peer_failed) {
+                    auto accepted = conn_listener->try_accept(50);
+                    if(!accepted) {
+                        // A joining node gives up if its contact dies, and will never
+                        // call. Its own listener shows whether it is still there.
+                        socket probe;
+                        if(abandon()
+                           || (refusal_is_final && probe.try_connect(other_ip_and_port.first, other_ip_and_port.second, 50) == ECONNREFUSED)) return false;
+                        continue;
+                    }
+                    s = std::move(*accepted);
+                    s.set_give_up(abandon);
+                } else {
+                    s = conn_listener->accept();
+                }
 
                 node_id_t remote_id = 0;
-                s.exchange(my_id, remote_id);
+                try {
+                    s.exchange(my_id, remote_id);
+                } catch(socket_error&) {
+                    // Whoever this was has gone. The node we want may still come.
+                    if(peer_failed && !abandon()) continue;
+                    throw;
+                }
 
                 sockets[remote_id] = std::move(s);
+                sockets[remote_id].set_give_up(nullptr);
+                watch(remote_id);
                 //If the connection we got wasn't the intended node, keep
                 //looping and try again; there must be multiple nodes connecting
                 //simultaneously

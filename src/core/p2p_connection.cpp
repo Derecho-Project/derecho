@@ -1,4 +1,5 @@
 #include <derecho/core/detail/p2p_connection.hpp>
+#include <derecho/core/derecho_exception.hpp>
 #include <derecho/conf/conf.hpp>
 #include <derecho/core/detail/rpc_utils.hpp>
 #include <derecho/sst/detail/poll_utils.hpp>
@@ -63,8 +64,12 @@ uint64_t P2PConnection::getOffsetBuf(MESSAGE_TYPE type, uint64_t seq_num) {
 std::optional<std::pair<uint8_t*, MESSAGE_TYPE>> P2PConnection::probe() {
     for(auto type : p2p_message_types) {
         // C-style cast: reinterpret the bytes of the buffer as a uint64_t, and also cast away volatile
-        if(((uint64_t&)incoming_p2p_buffer[getOffsetSeqNum(type, incoming_seq_nums_map[type])])
-           == incoming_seq_nums_map[type] + 1) {
+        const uint64_t arrived = (uint64_t&)incoming_p2p_buffer[getOffsetSeqNum(type, incoming_seq_nums_map[type])];
+        // Repliers do not wait for this thread. If it falls a whole window
+        // behind, a reply is overwritten and all later ones would be ignored.
+        if(arrived > incoming_seq_nums_map[type] + 1)
+            throw derecho::derecho_exception("P2P window overrun: more unread replies than window_size");
+        if(arrived == incoming_seq_nums_map[type] + 1) {
             return std::make_pair(const_cast<uint8_t*>(incoming_p2p_buffer.get())
                                           + getOffsetBuf(type, incoming_seq_nums_map[type]),
                                   type);

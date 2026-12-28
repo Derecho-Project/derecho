@@ -9,6 +9,7 @@
 #include <iostream>
 #include <linux/tcp.h>
 #include <netdb.h>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -51,22 +52,26 @@ socket::socket(std::string server_ip, uint16_t server_port, bool retry)
             ;
     } else {
         if(connect(sock, (sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
+            close(sock);
             throw connection_failure(server_ip);
         }
     }
 }
-socket::socket(socket&& s) : sock(s.sock), remote_ip(s.remote_ip), remote_port(s.remote_port) {
+socket::socket(socket&& s) : sock(s.sock), remote_ip(s.remote_ip), remote_port(s.remote_port), give_up(std::move(s.give_up)) {
     s.sock = -1;
     s.remote_ip = std::string();
     s.remote_port = 0;
 }
 
 socket& socket::operator=(socket&& s) {
+    if(this == &s) return *this;
+    if(sock >= 0) close(sock);
     sock = s.sock;
     s.sock = -1;
     remote_ip = std::move(s.remote_ip);
     remote_port = s.remote_port;
     s.remote_port = 0;
+    give_up = std::move(s.give_up);
     return *this;
 }
 
@@ -76,7 +81,20 @@ socket::~socket() {
 
 bool socket::is_empty() const noexcept { return sock == -1; }
 
+bool socket::is_closed() const noexcept {
+    pollfd event{sock, POLLRDHUP, 0};
+    return sock < 0 || (poll(&event, 1, 0) > 0 && (event.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)));
+}
+
+void socket::await(short events) const {
+    pollfd event{sock, events, 0};
+    while(poll(&event, 1, 50) == 0) {
+        if(give_up()) throw socket_io_error(ETIMEDOUT, "Gave up waiting for " + remote_ip);
+    }
+}
+
 int socket::try_connect(std::string servername, uint16_t port, int timeout_ms) {
+    if(sock >= 0) close(sock);
     sock = ::socket(AF_INET, SOCK_STREAM, 0);
     if(sock < 0) throw connection_failure(servername);
 
@@ -94,6 +112,11 @@ int socket::try_connect(std::string servername, uint16_t port, int timeout_ms) {
     serv_addr.sin_family = AF_INET;
     serv_addr.sin_port = htons(port);
     memcpy(&serv_addr.sin_addr.s_addr, server->h_addr, server->h_length);
+
+    int optval = 1;
+    if(setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &optval, sizeof(optval))) {
+        fprintf(stderr, "WARNING: Failed to disable Nagle's algorithm, continue without TCP_NODELAY...\n");
+    }
 
     //Temporarily set socket to nonblocking in order to connect with a timeout
     int sock_flags = fcntl(sock, F_GETFL, 0);
@@ -142,7 +165,9 @@ int socket::try_connect(std::string servername, uint16_t port, int timeout_ms) {
         sock_flags &= ~O_NONBLOCK;
         return_code = fcntl(sock, F_SETFL, sock_flags);  //This should return 0
     } else {
+        // The number can be reused at once by another thread's connection.
         close(sock);
+        sock = -1;
     }
     close(epoll_fd);
     return return_code;
@@ -155,6 +180,7 @@ void socket::read(uint8_t* buffer, size_t size) {
 
     size_t total_bytes = 0;
     while(total_bytes < size) {
+        if(give_up) await(POLLIN);
         ssize_t new_bytes = ::read(sock, buffer + total_bytes, size - total_bytes);
         if(new_bytes > 0) {
             total_bytes += new_bytes;
@@ -189,9 +215,12 @@ void socket::write(const uint8_t* buffer, size_t size) {
     while(total_bytes < size) {
         //MSG_NOSIGNAL makes send return a proper error code if the socket has been
         //closed by the remote, rather than crashing the entire program with a SIGPIPE
-        ssize_t bytes_written = send(sock, buffer + total_bytes, size - total_bytes, MSG_NOSIGNAL);
+        ssize_t bytes_written = send(sock, buffer + total_bytes, size - total_bytes,
+                                     MSG_NOSIGNAL | (give_up ? MSG_DONTWAIT : 0));
         if(bytes_written >= 0) {
             total_bytes += bytes_written;
+        } else if(give_up && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            await(POLLOUT);
         } else if(bytes_written == -1 && errno == ECONNRESET) {
             throw connection_reset_error("socket::write: Connection reset on socket to " + remote_ip);
         } else if(bytes_written == -1 && errno == EPIPE) {

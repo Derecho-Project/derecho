@@ -190,7 +190,7 @@ void PersistenceManager::handle_persist_request(subgroup_id_t subgroup_id, persi
                            subgroup_id);
         }
         // Update persisted_num in SST
-        gmssst::set(Vc.gmsSST->persisted_num[Vc.gmsSST->get_local_index()][subgroup_id], persisted_version);
+        __atomic_store_n(&Vc.gmsSST->persisted_num[Vc.gmsSST->get_local_index()][subgroup_id], persisted_version, __ATOMIC_RELEASE);
         Vc.gmsSST->put(Vc.multicast_group->get_shard_sst_indices(subgroup_id),
                        Vc.gmsSST->persisted_num,
                        subgroup_id);
@@ -198,6 +198,8 @@ void PersistenceManager::handle_persist_request(subgroup_id_t subgroup_id, persi
     } catch(persistent::persistent_exception& exp) {
         dbg_debug(persistence_logger, "exception on persist():subgroup={},ver={},what={}.", subgroup_id, version, exp.what());
         std::cout << "exception on persistent:subgroup=" << subgroup_id << ",ver=" << version << "exception message:" << exp.what() << std::endl;
+        // A failed disk cannot vote for a later frontier or block the healthy primary.
+        std::terminate();
     }
 }
 

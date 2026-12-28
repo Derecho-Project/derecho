@@ -50,3 +50,8 @@ target_link_libraries(deserialize_and_run_test derecho)
 
 add_executable(subgroup_view_callbacks subgroup_view_callbacks.cpp)
 target_link_libraries(subgroup_view_callbacks derecho)
+
+# second_failure_test, started by second_failure_test.py
+add_executable(second_failure_test second_failure_test.cpp)
+target_link_libraries(second_failure_test derecho)
+target_link_options(second_failure_test PRIVATE -Wl,--export-dynamic-symbol=derecho_test_point)

@@ -11,6 +11,8 @@
 #include <derecho/core/detail/connection_manager.hpp>
 #include <derecho/utils/logger.hpp>
 
+#include <atomic>
+#include <optional>
 #include <iostream>
 #include <map>
 #include <rdma/fabric.h>
@@ -60,6 +62,22 @@ public:
     inline void set_ce_idx(const uint32_t& idx) { _ce_idx = idx; }
     inline void set_remote_id(const uint32_t& rid) { _remote_id = rid; }
     inline bool is_managed() { return _managed; }
+    // Only SST writes and failure probes opt into request-scoped completion.
+    uintptr_t arm_write();
+    static bool finish_write(void* context, int32_t result);
+    ~lf_completion_entry_ctxt();
+    void* write_context() {
+        return token ? reinterpret_cast<void*>(token) : static_cast<void*>(this);
+    }
+    std::optional<int32_t> write_result() const {
+        const auto value = outcome.load(std::memory_order_acquire);
+        if(value) return value;
+        return {};
+    }
+
+private:
+    uintptr_t token = 0;
+    std::atomic<int32_t> outcome{0};
 };
 
 /**
@@ -75,6 +93,7 @@ private:
      *     side. Otherwise, it initiate a connection to remote side.
      */
     void connect_endpoint(bool is_lf_server);
+    bool connected = false;
     /** Initialize resource endpoint using fi_info
      *
      * @param fi The fi_info object
@@ -108,7 +127,7 @@ public:
     /** tx/rx completion queue */
     // struct fid_cq *txcq, *rxcq; - moved to g_ctxt
     /** Handle for the LibFabric endpoint. */
-    struct fid_ep* ep;
+    struct fid_ep* ep = nullptr;
     /** memory region for remote writer */
     struct fid_mr* write_mr;
     /** memory region for remote writer */
@@ -126,7 +145,10 @@ public:
     /** remote write memory address */
     fi_addr_t remote_fi_addr;
     /** the event queue */
-    struct fid_eq* eq;
+    struct fid_eq* eq = nullptr;
+
+    /** False if the remote node failed before the connection was complete. */
+    bool is_connected() const { return connected; }
 
     /**
      * Out-of-Band memory and send management
@@ -369,6 +391,13 @@ public:
     void post_two_sided_receive(lf_completion_entry_ctxt* ctxt, const long long int size);
     void post_two_sided_receive(lf_completion_entry_ctxt* ctxt, const long long int offset, const long long int size);
 };
+
+/**
+ * Ends every wait for a peer once the check reports that it has failed, or its
+ * TCP connection closes. Call before lf_initialize. A connection that could not
+ * be completed is then reported by is_connected() instead of ending the process.
+ */
+void set_failure_check(std::function<bool(uint32_t)> check);
 
 /**
  * Adds a new node to the SST TCP connections set.

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -164,17 +165,27 @@ public:
      */
     SSTField<bool> wedged;
     /**
-     * Indicates the number of messages to accept from each sender (of each
-     * subgroup) in the current view change. Just like num_received, each
-     * subgroup has its own range of entries in this array, starting at that
-     * subgroup's num_received_offset and consisting of one entry per sender.
+     * The ragged trim for the whole group: for every shard of every subgroup,
+     * and every sender in that shard, the last message index to deliver in this
+     * view. Meaningful only together with trim_ballot.
      */
     SSTFieldVector<int> global_min;
     /**
-     * Array indicating whether each shard leader (indexed by subgroup number)
-     * has published a global_min for the current view change
+     * Which members the proposer of the trim knew to have failed. The next view
+     * does not try to connect to these.
      */
-    SSTFieldVector<bool> global_min_ready;
+    SSTFieldVector<bool> trim_failed;
+    /**
+     * The highest ballot this member has promised to support. The ballot of the
+     * leader at rank r is r + 1. Zero means none.
+     */
+    SSTField<int32_t> trim_promise;
+    /**
+     * The ballot under which this member logged the trim it now shows, zero if
+     * none, or trim_decided once it knows that the trim is final.
+     */
+    SSTField<int32_t> trim_ballot;
+    static constexpr int32_t trim_decided = std::numeric_limits<int32_t>::max();
     /** for SST multicast */
     SSTFieldVector<uint8_t> slots;
     SSTFieldVector<int32_t> num_received_sst;
@@ -196,7 +207,7 @@ public:
      * @param   slot_size
      * @param   index_field_size
      */
-    DerechoSST(const sst::SSTParams& parameters, uint32_t num_subgroups, uint32_t signature_size, uint32_t num_received_size, uint64_t slot_size, uint32_t index_field_size)
+    DerechoSST(const sst::SSTParams& parameters, uint32_t num_subgroups, uint32_t signature_size, uint32_t num_received_size, uint32_t trim_size, uint64_t slot_size, uint32_t index_field_size)
             : sst::SST<DerechoSST>(this, parameters),
               seq_num(num_subgroups),
               delivered_num(num_subgroups),
@@ -213,22 +224,33 @@ public:
               joiner_rdmc_ports(100 + parameters.members.size()),
               joiner_external_ports(100 + parameters.members.size()),
               num_received(num_received_size),
-              global_min(num_received_size),
-              global_min_ready(num_subgroups),
+              global_min(trim_size),
+              trim_failed(parameters.members.size()),
               slots(slot_size),
               num_received_sst(num_received_size),
               index(index_field_size),
               local_stability_frontier(num_subgroups) {
-        SSTInit(seq_num, delivered_num, signatures,
+        SSTLayout(seq_num, delivered_num, signatures,
                 persisted_num, signed_num, verified_num,
                 vid, suspected, changes, joiner_ips,
                 joiner_gms_ports, joiner_state_transfer_ports, joiner_sst_ports, joiner_rdmc_ports, joiner_external_ports,
                 num_changes, num_committed, num_acked, num_installed,
-                num_received, wedged, global_min, global_min_ready,
+                num_received, wedged, global_min, trim_failed, trim_promise, trim_ballot,
                 slots, num_received_sst, index, local_stability_frontier, rip);
-        //Once superclass constructor has finished, table entries can be initialized
         for(unsigned int row = 0; row < get_num_rows(); ++row) {
             vid[row] = 0;
+            // Nothing sent or received. The row of a member that failed before it
+            // connected keeps these values, so zero would mean one message.
+            for(size_t i = 0; i < seq_num.size(); ++i) {
+                seq_num[row][i] = delivered_num[row][i] = -1;
+                persisted_num[row][i] = signed_num[row][i] = verified_num[row][i] = -1;
+            }
+            for(size_t i = 0; i < num_received.size(); ++i) {
+                num_received[row][i] = num_received_sst[row][i] = -1;
+            }
+            for(size_t i = 0; i < index.size(); ++i) {
+                index[row][i] = -1;
+            }
             for(size_t i = 0; i < suspected.size(); ++i) {
                 suspected[row][i] = false;
             }
@@ -237,9 +259,11 @@ public:
                 changes[row][i].change_id = 0;
                 changes[row][i].end_of_view = false;
             }
-            for(size_t i = 0; i < global_min_ready.size(); ++i) {
-                global_min_ready[row][i] = false;
+            for(size_t i = 0; i < trim_failed.size(); ++i) {
+                trim_failed[row][i] = false;
             }
+            trim_promise[row] = 0;
+            trim_ballot[row] = 0;
             for(size_t i = 0; i < global_min.size(); ++i) {
                 global_min[row][i] = 0;
             }
@@ -261,6 +285,7 @@ public:
             }
             rip[row] = false;
         }
+        SSTConnect();
     }
 
     /**

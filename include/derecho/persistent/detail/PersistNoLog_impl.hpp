@@ -24,24 +24,9 @@ void saveNoLogObjectInFile(
     sprintf(tmpfilepath, "%s.tmp", filepath);
     // 2 - serialize
     auto size = mutils::bytes_size(obj);
-    uint8_t* buf = new uint8_t[size];
-    memset(buf, 0, size);
-    mutils::to_bytes(obj, buf);
-    // 3 - write to tmp file
-    int fd = open(tmpfilepath, O_RDWR | O_CREAT, S_IWUSR | S_IRUSR | S_IRGRP | S_IWGRP | S_IROTH);
-    if(fd == -1) {
-        throw persistent_file_error("Failed to open file.", errno);
-    }
-    ssize_t nWrite = write(fd, buf, size);
-    delete[] buf;
-    if(nWrite != (ssize_t)size) {
-        throw persistent_file_error("Failed to write to file.", errno);
-    }
-    close(fd);
-    // 4 - atomically rename
-    if(rename(tmpfilepath, filepath) != 0) {
-        throw persistent_file_error("Failed to rename file.", errno);
-    }
+    auto buf = std::make_unique<uint8_t[]>(size);
+    mutils::to_bytes(obj, buf.get());
+    replacePersistentFile(tmpfilepath, filepath, buf.get(), size);
 }
 
 template <typename ObjectType, StorageType storageType>

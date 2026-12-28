@@ -24,6 +24,13 @@ using lock_guard_t = std::lock_guard<std::mutex>;
 using unique_lock_t = std::unique_lock<std::mutex>;
 using shared_lock_t = std::shared_lock<std::shared_timed_mutex>;
 
+/* A test program can define this function to stop the process at a chosen step
+ * of a view change. Otherwise it is null and is never called. */
+extern "C" __attribute__((weak)) void derecho_test_point(const char* step);
+static void test_point(const char* step) {
+    if(derecho_test_point) derecho_test_point(step);
+}
+
 ViewManager::ViewManager(
         const SubgroupInfo& subgroup_info,
         const std::vector<std::type_index>& subgroup_type_order,
@@ -42,6 +49,13 @@ ViewManager::ViewManager(
           subgroup_objects(object_pointer_map),
           any_persistent_objects(any_persistent_objects),
           persistence_manager(persistence_manager) {
+    tcp_sockets.set_failure_check([this](node_id_t who) { return has_failed(who); }, std::chrono::seconds(10), true);
+#ifndef USE_VERBS_API
+    // A dead node's connections all close at once. This one exists first.
+    const auto lost = [this](uint32_t who) { return has_failed(who) || tcp_sockets.is_lost(who); };
+    sst::set_failure_check(lost);
+    rdma::impl::lf_set_failure_check(lost);
+#endif
     rls_default_info("Derecho library running version {}.{}.{} + {} commits",
                      derecho::MAJOR_VERSION, derecho::MINOR_VERSION, derecho::PATCH_VERSION,
                      derecho::COMMITS_AHEAD_OF_VERSION);
@@ -60,6 +74,62 @@ ViewManager::~ViewManager() {
         old_view_cleanup_thread.join();
     }
     tcp_sockets.destroy();
+}
+
+/* ----------  0. Failures while a view is being installed ------------- */
+
+void ViewManager::lost_during_setup(node_id_t who) {
+    dbg_warn(vm_logger, "Lost node {} while installing a view", who);
+    std::lock_guard<std::mutex> lock(lost_mutex);
+    lost_members.insert(who);
+}
+
+bool ViewManager::has_failed(node_id_t who) {
+    {
+        std::lock_guard<std::mutex> lock(lost_mutex);
+        if(lost_members.count(who)) return true;
+    }
+    // Use the old view while the new one is being set up. Its failure detector
+    // runs until the new view is ready.
+    if(!curr_view || !curr_view->gmsSST) return false;
+    const int rank = curr_view->rank_of(who);
+    const auto& suspected = curr_view->gmsSST->suspected;
+    const int me = curr_view->my_rank;
+    for(int row = 0; row < curr_view->num_members; ++row) {
+        if(row != me && suspected[me][row]) continue;
+        // If the others have given up on this node they will not answer either.
+        if((rank >= 0 && suspected[row][rank]) || (suspected[row][me] && !bSilent)) return true;
+    }
+    return false;
+}
+
+void ViewManager::report_failure_in_view(int32_t vid, node_id_t who) {
+    const int32_t installed = installed_vid;
+    if(vid == installed) {
+        report_failure(who);
+    } else if(vid > installed) {
+        lost_during_setup(who);
+    }
+}
+
+bool ViewManager::suspect_lost_members() {
+    installed_vid = curr_view->vid;
+    std::set<node_id_t> lost;
+    {
+        std::lock_guard<std::mutex> lock(lost_mutex);
+        lost.swap(lost_members);
+    }
+    bool found = false;
+    DerechoSST& sst = *curr_view->gmsSST;
+    for(int rank = 0; rank < curr_view->num_members; ++rank) {
+        if(!curr_view->failed[rank] && !lost.count(curr_view->members[rank])) continue;
+        gmssst::set(sst.suspected[curr_view->my_rank][rank], true);
+        curr_view->failed[rank] = false;
+        found = true;
+    }
+    curr_view->num_failed = 0;
+    if(found) sst.put(sst.suspected);
+    return found;
 }
 
 /* ----------  1. Constructor Components ------------- */
@@ -174,6 +244,10 @@ bool ViewManager::restart_to_initial_view() {
 
     bool got_initial_view = false;
     while(!got_initial_view) {
+        // A failed prepare/commit can re-enter here after the last candidate.
+        if(restart_state->num_leader_failures >= restart_state->restart_leader_ips.size()
+           || restart_state->num_leader_failures >= restart_state->restart_leader_ports.size())
+            throw derecho_exception("No configured restart leader remains.");
         //Determine if I am the current restart leader
         if(my_ip == restart_state->restart_leader_ips[restart_state->num_leader_failures]
            && my_gms_port == restart_state->restart_leader_ports[restart_state->num_leader_failures]) {
@@ -328,14 +402,12 @@ bool ViewManager::send_join_request() {
             restart_state->load_ragged_trim(*curr_view);
             dbg_debug(vm_logger, "In restart mode, sending {} ragged trims to leader", restart_state->logged_ragged_trim.size());
             /* Protocol: Send the number of RaggedTrim objects, then serialize each RaggedTrim */
-            /* Since we know this node is only a member of one shard per subgroup,
-             * the size of the outer map (subgroup IDs) is the number of RaggedTrims. */
-            leader_connection->write(restart_state->logged_ragged_trim.size());
+            leader_connection->write(multimap_size(restart_state->logged_ragged_trim));
             for(const auto& id_to_shard_map : restart_state->logged_ragged_trim) {
-                assert(id_to_shard_map.second.size() == 1);  //The inner map has one entry
-                const std::unique_ptr<RaggedTrim>& ragged_trim = id_to_shard_map.second.begin()->second;
-                leader_connection->write(mutils::bytes_size(*ragged_trim));
-                mutils::post_object(leader_socket_write, *ragged_trim);
+                for(const auto& shard_and_trim : id_to_shard_map.second) {
+                    leader_connection->write(mutils::bytes_size(*shard_and_trim.second));
+                    mutils::post_object(leader_socket_write, *shard_and_trim.second);
+                }
             }
         } catch(tcp::socket_error& e) {
             //If any of the leader socket operations throws an error, stop and return false
@@ -385,6 +457,7 @@ bool ViewManager::receive_view_and_leaders() {
     //Set up non-serialized fields of curr_view
     curr_view->subgroup_type_order = subgroup_type_order;
     curr_view->my_rank = curr_view->rank_of(getConfUInt32(Conf::DERECHO_LOCAL_ID));
+    test_point("joining");
     return true;
 }
 
@@ -463,7 +536,9 @@ void ViewManager::truncate_logs() {
         if(!shard_found) {
             continue;
         }
-        const auto& my_shard_ragged_trim = id_to_shard_map.second.at(my_shard_id);
+        const auto found = id_to_shard_map.second.find(my_shard_id);
+        if(found == id_to_shard_map.second.end()) continue;
+        const auto& my_shard_ragged_trim = found->second;
         persistent::version_t max_delivered_version = RestartState::ragged_trim_to_latest_version(
                 my_shard_ragged_trim->vid, my_shard_ragged_trim->max_received_by_sender);
         dbg_trace(vm_logger, "Truncating persistent log for subgroup {} to version {}", subgroup_id, max_delivered_version);
@@ -474,6 +549,7 @@ void ViewManager::truncate_logs() {
 
 void ViewManager::initialize_multicast_groups(const UserMessageCallbacks& callbacks,
                                               MulticastGroupCallbacks internal_callbacks) {
+    test_point("joined state");
     initialize_rdmc_sst();
     std::map<subgroup_id_t, SubgroupSettings> subgroup_settings_map;
     auto sizes = derive_subgroup_settings(*curr_view, subgroup_settings_map);
@@ -497,6 +573,7 @@ void ViewManager::initialize_multicast_groups(const UserMessageCallbacks& callba
 }
 
 void ViewManager::finish_setup() {
+    test_point("joined sst");
     //At this point curr_view has been committed by the leader
     if(in_total_restart) {
         //If we were doing total restart, it has completed successfully
@@ -516,11 +593,19 @@ void ViewManager::finish_setup() {
     if(curr_view->vid != 0 && curr_view->my_rank != curr_view->find_rank_of_leader()) {
         // If this node is joining an existing group with a non-initial view, copy the leader's num_changes, num_acked, and num_committed
         // Otherwise, you'll immediately think that there's a new proposed view change because gmsSST.num_changes[leader] > num_acked[my_rank]
-        curr_view->gmsSST->init_local_change_proposals(curr_view->find_rank_of_leader());
+        // The leader may have died since it admitted this node, before its row arrived. Then use the next
+        // member's row. num_installed is the last of these counters to arrive, and is zero only after a total restart.
+        int source = curr_view->find_rank_of_leader();
+        for(int rank = source; rank < curr_view->num_members; ++rank) {
+            if(rank != curr_view->my_rank && __atomic_load_n(&curr_view->gmsSST->num_installed[rank], __ATOMIC_ACQUIRE) > 0) {
+                source = rank;
+                break;
+            }
+        }
+        curr_view->gmsSST->init_local_change_proposals(source);
         curr_view->gmsSST->push_row_except_slots();
         dbg_debug(vm_logger, "Joining node initialized its SST row from the leader");
     }
-    dbg_trace(vm_logger, "Initial SST state: {}", curr_view->gmsSST->to_string());
 
     // Handle any external-client requests that were waiting for the group to start
     for(auto& external_socket : startup_pending_external_sockets) {
@@ -531,6 +616,7 @@ void ViewManager::finish_setup() {
 
     create_threads();
     register_predicates();
+    if(suspect_lost_members()) curr_view->wedge();
 
     shared_lock_t lock(view_mutex);
     for(auto& view_upcall : view_upcalls) {
@@ -538,46 +624,34 @@ void ViewManager::finish_setup() {
     }
 }
 
-void ViewManager::send_logs() {
-    assert(in_total_restart);
-    //The restart leader doesn't have curr_view
-    const View& restart_view = curr_view ? *curr_view : restart_leader_state_machine->get_restart_view();
-    /* If we're in total restart mode, prior_view_shard_leaders is equal
-     * to restart_state->restart_shard_leaders */
-    node_id_t my_id = getConfUInt32(Conf::DERECHO_LOCAL_ID);
-    for(subgroup_id_t subgroup_id = 0; subgroup_id < prior_view_shard_leaders.size(); ++subgroup_id) {
-        for(uint32_t shard = 0; shard < prior_view_shard_leaders[subgroup_id].size(); ++shard) {
-            if(my_id == prior_view_shard_leaders[subgroup_id][shard]) {
-                dbg_debug(vm_logger, "This node is the restart leader for subgroup {}, shard {}. Sending object data to shard members.", subgroup_id, shard);
-                //Send object data to all shard members, since they will all be in receive_objects()
-                for(node_id_t shard_member : restart_view.subgroup_shard_views[subgroup_id][shard].members) {
-                    if(shard_member != my_id) {
-                        send_subgroup_object(subgroup_id, shard_member);
-                    }
-                }
-            }
-        }
-    }
-}
-
 void ViewManager::setup_initial_tcp_connections(const View& initial_view, const node_id_t my_id) {
+    {
+        // A node that failed in an earlier attempt may be back.
+        std::lock_guard<std::mutex> lock(lost_mutex);
+        lost_members.clear();
+    }
     //Establish TCP connections to each other member of the view in ascending order
     for(int i = 0; i < initial_view.num_members; ++i) {
-        if(initial_view.members[i] != my_id) {
+        if(initial_view.members[i] != my_id && !initial_view.failed[i]) {
             if(tcp_sockets.add_node(initial_view.members[i],
                                     {initial_view.member_ips_and_ports[i].ip_address,
                                      initial_view.member_ips_and_ports[i].state_transfer_port})) {
                 dbg_debug(vm_logger, "Established a state-transfer TCP connection to node {}", initial_view.members[i]);
             } else {
-                // This should rarely happen, and it's not clear how to recover from it,
-                // but at least print a readable error message before the inevitable crash
                 dbg_error(vm_logger, "Failed to establish an initial TCP connection to node {}!", initial_view.members[i]);
+                lost_during_setup(initial_view.members[i]);
             }
         }
     }
+    test_point("joined tcp");
 }
 
 void ViewManager::reinit_tcp_connections(const View& initial_view, const node_id_t my_id) {
+    {
+        // A node that failed in an earlier attempt may be back.
+        std::lock_guard<std::mutex> lock(lost_mutex);
+        lost_members.clear();
+    }
     //Delete sockets for failed members no longer in the view
     tcp_sockets.filter_to(initial_view.members);
     //Recheck the members list and establish connections to any new members
@@ -745,10 +819,10 @@ void ViewManager::await_rejoining_nodes(const node_id_t my_id) {
         //Compute a final ragged trim
         //Actually, I don't think there's anything to "compute" because
         //we only kept the latest ragged trim from each subgroup and shard
-        //So just mark all of the RaggedTrims with the "restart leader" value to stamp them with our approval
+        //So just mark all of the RaggedTrims as decided to stamp them with our approval
         for(auto& subgroup_to_map : restart_state->logged_ragged_trim) {
             for(auto& shard_trim_pair : subgroup_to_map.second) {
-                shard_trim_pair.second->leader_id = std::numeric_limits<node_id_t>::max();
+                shard_trim_pair.second->ballot = DerechoSST::trim_decided;
             }
         }
         whendebug(restart_leader_state_machine->print_longest_logs(););
@@ -888,7 +962,7 @@ void ViewManager::register_predicates() {
 
     auto change_commit_ready = [this](const DerechoSST& gmsSST) {
         return active_leader
-               && min_acked(gmsSST, curr_view->failed) > gmsSST.num_committed[curr_view->my_rank];
+               && agreed_changes(gmsSST, *curr_view) > gmsSST.num_committed[curr_view->my_rank];
     };
     auto commit_change = [this](DerechoSST& sst) { leader_commit_change(sst); };
     if(!change_commit_ready_handle.is_valid()) {
@@ -897,8 +971,12 @@ void ViewManager::register_predicates() {
     }
 
     auto leader_proposed_change = [this](const DerechoSST& gmsSST) {
-        return gmsSST.num_changes[curr_view->find_rank_of_leader()]
-               > gmsSST.num_acked[curr_view->my_rank];
+        const int leader = curr_view->find_rank_of_leader();
+        const int proposed = __atomic_load_n(&gmsSST.num_changes[leader], __ATOMIC_ACQUIRE);
+        // A new leader may replace changes that were never agreed, or end the
+        // batch at one that was acknowledged before.
+        return proposed > gmsSST.num_acked[curr_view->my_rank]
+               || !same_changes(gmsSST, leader, curr_view->my_rank, proposed - gmsSST.num_installed[curr_view->my_rank]);
     };
     auto ack_proposed_change = [this](DerechoSST& sst) { acknowledge_proposed_change(sst); };
     if(!leader_proposed_handle.is_valid()) {
@@ -912,10 +990,16 @@ void ViewManager::register_predicates() {
      * batch of changes, including the end-of-view marker.
      */
     auto leader_committed_changes = [this](const DerechoSST& gmsSST) {
-        const int leader_rank = curr_view->find_rank_of_leader();
-        return gmsSST.num_committed[leader_rank]
+        // The leader may die after telling only some of us. A later leader would
+        // commit the same changes, so it is enough that anyone saw the commit.
+        for(int rank = 0; rank < curr_view->num_members; ++rank) {
+            if(__atomic_load_n(&gmsSST.num_committed[rank], __ATOMIC_ACQUIRE)
                        > gmsSST.num_installed[curr_view->my_rank]
-               && end_of_view_committed(gmsSST, leader_rank);
+               && end_of_view_committed(gmsSST, rank)) {
+                return true;
+            }
+        }
+        return false;
     };
     auto view_change_trig = [this](DerechoSST& sst) { start_meta_wedge(sst); };
     if(!leader_committed_handle.is_valid()) {
@@ -971,6 +1055,9 @@ void ViewManager::propose_changes(DerechoSST& gmsSST) {
     const int my_rank = curr_view->my_rank;
     bool done_with_joins = !has_pending_join();
     while(!done_with_joins || suspected_not_equal(gmsSST, last_suspected)) {
+        // Match new_suspicion and report_failure during collective Group::leave(true).
+        // A peer may publish self-suspicion before its RIP reaches this leader.
+        if(bSilent) return;
         //First, check for failures
         const std::vector<int> failed_ranks = process_suspicions(gmsSST);
         for(const int failed_rank : failed_ranks) {
@@ -994,12 +1081,6 @@ void ViewManager::propose_changes(DerechoSST& gmsSST) {
                 gmssst::increment(gmsSST.num_changes[my_rank]);
                 dbg_debug(vm_logger, "Leader proposed change #{} to remove failed node {}. Num_installed is currently {}", gmsSST.num_changes[my_rank], curr_view->members[failed_rank], gmsSST.num_installed[my_rank]);
                 //Note: The proposed change has not actually been pushed yet
-            }
-            //If the next view has already been proposed, update it with the new failures
-            if(next_view && changes_includes_end_of_view(gmsSST, my_rank)) {
-                const int failed_rank_in_next_view = next_view->rank_of(curr_view->members[failed_rank]);
-                next_view->failed[failed_rank_in_next_view] = true;
-                next_view->num_failed++;
             }
         }
 
@@ -1218,9 +1299,9 @@ void ViewManager::new_leader_takeover(DerechoSST& gmsSST) {
 }
 
 void ViewManager::leader_commit_change(DerechoSST& gmsSST) {
-    dbg_debug(vm_logger, "min_acked was {}, and leader's num_committed was {}", min_acked(gmsSST, curr_view->failed), gmsSST.num_committed[curr_view->my_rank]);
-    gmssst::set(gmsSST.num_committed[gmsSST.get_local_index()],
-                min_acked(gmsSST, curr_view->failed));  // Leader commits a new request
+    // Commit whole batches only. Any member may have to finish this view change,
+    // so each must know where the batch ends before anyone acts on it.
+    gmssst::set(gmsSST.num_committed[gmsSST.get_local_index()], agreed_changes(gmsSST, *curr_view));
     dbg_debug(vm_logger, "Leader committing change proposal #{}", gmsSST.num_committed[gmsSST.get_local_index()]);
     gmsSST.put(gmsSST.num_committed);
 }
@@ -1282,7 +1363,17 @@ void ViewManager::start_meta_wedge(DerechoSST& gmsSST) {
     gmsSST.predicates.remove(change_commit_ready_handle);
     gmsSST.predicates.remove(leader_proposed_handle);
 
+    // Pass on the news of the commit in case its leader has died.
+    for(int rank = 0; rank < curr_view->num_members; ++rank) {
+        const int committed = __atomic_load_n(&gmsSST.num_committed[rank], __ATOMIC_ACQUIRE);
+        if(committed > gmsSST.num_committed[curr_view->my_rank] && end_of_view_committed(gmsSST, rank)) {
+            gmssst::set(gmsSST.num_committed[curr_view->my_rank], std::min(committed, static_cast<int>(gmsSST.num_changes[curr_view->my_rank])));
+        }
+    }
+    gmsSST.put(gmsSST.num_committed);
+
     curr_view->wedge();
+    test_point("wedged");
 
     /* We now need to wait for all other nodes to wedge the current view,
      * which is called "meta-wedged." To do that, this predicate trigger
@@ -1306,6 +1397,7 @@ void ViewManager::start_meta_wedge(DerechoSST& gmsSST) {
 
 void ViewManager::terminate_epoch(DerechoSST& gmsSST) {
     dbg_debug(vm_logger, "MetaWedged is true; continuing epoch termination");
+    test_point("terminating");
 
     // go through all subgroups first and acknowledge all messages received through SST
     for(const auto& shard_settings_pair :
@@ -1325,7 +1417,9 @@ void ViewManager::terminate_epoch(DerechoSST& gmsSST) {
         // wait for all pending sst sends to finish
         dbg_debug(vm_logger, "Waiting for pending SST sends to finish");
         curr_view->multicast_group->sst_send_trigger(subgroup_id, curr_subgroup_settings, num_shard_members, gmsSST);
-        gmsSST.put_with_completion();
+        // sst_send_trigger already posts every outstanding slot before its
+        // index. Complete just the guard, never overwrite live slot storage.
+        gmsSST.put_with_completion(gmsSST.index);
         gmsSST.sync_with_members(curr_view->multicast_group->get_shard_sst_indices(subgroup_id));
         while(curr_view->multicast_group->receiver_predicate(
                 curr_subgroup_settings, shard_ranks_by_sender_rank,
@@ -1344,124 +1438,181 @@ void ViewManager::terminate_epoch(DerechoSST& gmsSST) {
         }
     }
 
-    gmsSST.put_with_completion();
+    gmsSST.put_with_completion(gmsSST.num_received);
     dbg_debug(vm_logger, "Doing an SST sync_with_members");
     gmsSST.sync_with_members();
 
-    // For subgroups in which I'm the shard leader, do RaggedEdgeCleanup for the leader
-    auto follower_subgroups_and_shards = std::make_shared<std::map<subgroup_id_t, uint32_t>>();
-    for(const auto& shard_settings_pair : curr_view->multicast_group->get_subgroup_settings()) {
-        const subgroup_id_t subgroup_id = shard_settings_pair.first;
-        const uint32_t shard_num = shard_settings_pair.second.shard_num;
-        const SubView& shard_view = curr_view->subgroup_shard_views.at(subgroup_id).at(shard_num);
-        uint num_shard_senders = 0;
-        for(auto v : shard_view.is_sender) {
-            if(v) num_shard_senders++;
-        }
-        if(num_shard_senders) {
-            if(shard_view.my_rank == curr_view->subview_rank_of_shard_leader(subgroup_id, shard_num)) {
-                leader_ragged_edge_cleanup(
-                        subgroup_id,
-                        shard_settings_pair.second.num_received_offset, shard_view.members,
-                        num_shard_senders);
-            } else {
-                // Keep track of which subgroups I'm a non-leader in, and what my
-                // corresponding shard ID is
-                follower_subgroups_and_shards->emplace(subgroup_id, shard_num);
-            }
-        }
-    }
-
-    // Wait for the shard leaders of subgroups I'm not a leader in to post
-    // global_min_ready before continuing.
-    auto leader_global_mins_are_ready = [this, follower_subgroups_and_shards](const DerechoSST& gmsSST) {
-        for(const auto& subgroup_shard_pair : *follower_subgroups_and_shards) {
-            const SubView& shard_view = curr_view->subgroup_shard_views.at(subgroup_shard_pair.first)
-                                                .at(subgroup_shard_pair.second);
-            node_id_t shard_leader = shard_view.members.at(
-                    curr_view->subview_rank_of_shard_leader(subgroup_shard_pair.first,
-                                                            subgroup_shard_pair.second));
-            if(!gmsSST.global_min_ready[curr_view->rank_of(shard_leader)][subgroup_shard_pair.first]) {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    auto global_min_ready_continuation = [this, follower_subgroups_and_shards](DerechoSST& gmsSST) {
-        echo_ragged_trim(follower_subgroups_and_shards, gmsSST);
-    };
-
-    gmsSST.predicates.insert(leader_global_mins_are_ready, global_min_ready_continuation,
-                             sst::PredicateType::ONE_TIME);
+    test_point("received");
+    trim_handle = gmsSST.predicates.insert([](const DerechoSST&) { return true; },
+                                           [this](DerechoSST& gmsSST) { agree_on_ragged_trim(gmsSST); },
+                                           sst::PredicateType::RECURRENT);
 }
 
-void ViewManager::echo_ragged_trim(
-        std::shared_ptr<std::map<subgroup_id_t, uint32_t>> follower_subgroups_and_shards,
-        DerechoSST& gmsSST) {
-    dbg_debug(vm_logger, "GlobalMins are ready for all {} subgroup leaders this node is waiting on", follower_subgroups_and_shards->size());
-    // Call RaggedEdgeCleanup for subgroups in which I'm not the leader
-    for(const auto& subgroup_shard_pair : *follower_subgroups_and_shards) {
-        const subgroup_id_t subgroup_id = subgroup_shard_pair.first;
-        const uint32_t shard_num = subgroup_shard_pair.second;
-        SubView& shard_view = curr_view->subgroup_shard_views.at(subgroup_id).at(shard_num);
-        uint num_shard_senders = 0;
-        for(auto v : shard_view.is_sender) {
-            if(v) num_shard_senders++;
+template <typename Function>
+void ViewManager::for_each_shard(const View& view, Function&& function) {
+    uint32_t trim_offset = 0, num_received_offset = 0;
+    for(subgroup_id_t subgroup = 0; subgroup < view.subgroup_shard_views.size(); ++subgroup) {
+        uint32_t most_senders = 0;
+        for(uint32_t shard = 0; shard < view.subgroup_shard_views[subgroup].size(); ++shard) {
+            const SubView& members = view.subgroup_shard_views[subgroup][shard];
+            const uint32_t senders = members.num_senders();
+            function(subgroup, shard, members, senders, num_received_offset, trim_offset);
+            trim_offset += senders;
+            most_senders = std::max(most_senders, senders);
         }
-        node_id_t shard_leader = shard_view.members[curr_view->subview_rank_of_shard_leader(
-                subgroup_id, shard_num)];
-        follower_ragged_edge_cleanup(
-                subgroup_id,
-                curr_view->rank_of(shard_leader),
-                curr_view->multicast_group->get_subgroup_settings().at(subgroup_id).num_received_offset,
-                num_shard_senders);
+        num_received_offset += most_senders;
     }
+}
 
-    //Now, for all subgroups I'm in (leader or not), wait for everyone to have echoed the leader's
-    //global_min_ready before delivering any messages; this means they have seen and logged the ragged trim
-    auto everyone_echoed_pred = [this](const DerechoSST& gmsSST) {
-        for(const auto& subgroup_shard_pair : curr_view->my_subgroups) {
-            const SubView& shard_view = curr_view->subgroup_shard_views.at(subgroup_shard_pair.first)
-                                                .at(subgroup_shard_pair.second);
-            for(const node_id_t shard_member : shard_view.members) {
-                int shard_member_rank = curr_view->rank_of(shard_member);
-                //Always check failed before reading an SST row
-                if(!curr_view->failed[shard_member_rank]
-                   && !gmsSST.global_min_ready[shard_member_rank][subgroup_shard_pair.first]) {
-                    return false;
-                }
-            }
-        }
-        return true;
+uint32_t ViewManager::compute_trim_size(const View& view) {
+    uint32_t size = 0;
+    for_each_shard(view, [&](subgroup_id_t, uint32_t, const SubView&, uint32_t senders, uint32_t, uint32_t) { size += senders; });
+    return size;
+}
+
+bool ViewManager::is_majority(const DerechoSST& gmsSST, int count) const {
+    if(disable_partitioning_safety) return true;
+    int members = 0;
+    for(int rank = 0; rank < curr_view->num_members; ++rank) members += !gmsSST.rip[rank];
+    return count >= members / 2 + 1;
+}
+
+/*
+ * All survivors must deliver the same messages before they leave this view, and
+ * must still agree if the leader fails while it is telling them which. This is
+ * Paxos, as in the TOCS paper, with the leader's rank as the ballot number:
+ *
+ *   1. Every member promises to ignore leaders ranked before the current one.
+ *   2. Once every live member has promised, and they are a majority, the leader
+ *      adopts the trim with the highest ballot that any of them has logged. If
+ *      there is none it computes one from what the live members have received.
+ *   3. Members log the leader's trim to disk and then echo it.
+ *   4. The trim is final once every live member has echoed it and they are a
+ *      majority. A restart also needs a majority, so it will find the trim.
+ *
+ * A member that knows the trim is final says so in its row before it moves on.
+ * It then takes no further part, so this is how a later leader learns of it.
+ *
+ * This runs repeatedly until the trim is final. Only this thread writes the
+ * promise and the ballot, and SST writes arrive in order, so a member that
+ * sees a ballot also sees the trim, and one that sees an echo sees no promise
+ * that the echo should have respected.
+ */
+void ViewManager::agree_on_ragged_trim(DerechoSST& gmsSST) {
+    const int me = curr_view->my_rank;
+    const int members = curr_view->num_members;
+    const auto promise_of = [&](int rank) { return __atomic_load_n(&gmsSST.trim_promise[rank], __ATOMIC_ACQUIRE); };
+    const auto ballot_of = [&](int rank) { return __atomic_load_n(&gmsSST.trim_ballot[rank], __ATOMIC_ACQUIRE); };
+    const auto copy_from = [&](int rank) {
+        gmssst::set(gmsSST.global_min[me], gmsSST.global_min[rank], gmsSST.global_min.size());
+        gmssst::set(gmsSST.trim_failed[me], gmsSST.trim_failed[rank], gmsSST.trim_failed.size());
     };
-
-    auto deliver_ragged_trim_trig = [this](DerechoSST& gmsSST) {
+    const auto publish = [&](int32_t ballot) {
+        if(any_persistent_objects) log_ragged_trim(ballot);
+        gmsSST.put(gmsSST.global_min);
+        gmsSST.put(gmsSST.trim_failed);
+        __atomic_store_n(&gmsSST.trim_ballot[me], ballot, __ATOMIC_RELEASE);
+        // Writes are sent from this row. Do not change it for a later ballot
+        // until everyone has these values.
+        gmsSST.put_with_completion(gmsSST.trim_ballot);
+    };
+    const auto finish = [&] {
+        gmsSST.predicates.remove(trim_handle);
+        if(gmsSST.trim_failed[me][me]) {
+            // The others decided without this node, so it may lack some of the messages.
+            throw derecho_exception("Some other node reported that I failed.  Node " + std::to_string(curr_view->members[me]) + " terminating.");
+        }
+        test_point("decided");
         deliver_ragged_trim(gmsSST);
     };
 
-    gmsSST.predicates.insert(everyone_echoed_pred, deliver_ragged_trim_trig,
-                             sst::PredicateType::ONE_TIME);
+    for(int rank = 0; rank < members; ++rank) {
+        if(ballot_of(rank) == DerechoSST::trim_decided) {
+            copy_from(rank);
+            publish(DerechoSST::trim_decided);
+            return finish();
+        }
+    }
+
+    const int leader = curr_view->find_rank_of_leader();
+    const int32_t ballot = leader + 1;
+    if(promise_of(me) < ballot) {
+        __atomic_store_n(&gmsSST.trim_promise[me], ballot, __ATOMIC_RELEASE);
+        gmsSST.put(gmsSST.trim_promise);
+    }
+
+    if(ballot_of(me) != ballot) {
+        if(leader == me) {
+            int promised = 0, newest = -1;
+            for(int rank = 0; rank < members; ++rank) {
+                if(!curr_view->failed[rank]) {
+                    if(promise_of(rank) < ballot) return;
+                    ++promised;
+                }
+                if(ballot_of(rank) > (newest < 0 ? 0 : ballot_of(newest))) newest = rank;
+            }
+            if(!is_majority(gmsSST, promised)) return;
+            test_point("promised");
+            if(newest >= 0) {
+                dbg_debug(vm_logger, "Adopting the ragged trim that member {} logged under ballot {}", newest, ballot_of(newest));
+                copy_from(newest);
+                // Its row can change only after it has promised to follow another
+                // leader. What we copied may then be a mixture, but we are deposed.
+                if(promise_of(newest) > ballot) return;
+            } else {
+                for_each_shard(*curr_view, [&](subgroup_id_t, uint32_t, const SubView& shard, uint32_t senders,
+                                               uint32_t received, uint32_t trim) {
+                    for(uint32_t sender = 0; sender < senders; ++sender) {
+                        int least = no_trim;
+                        for(const node_id_t member : shard.members) {
+                            const int rank = curr_view->rank_of(member);
+                            if(curr_view->failed[rank]) continue;
+                            const int count = __atomic_load_n(&gmsSST.num_received[rank][received + sender], __ATOMIC_ACQUIRE);
+                            least = least == no_trim ? count : std::min(least, count);
+                        }
+                        gmssst::set(gmsSST.global_min[me][trim + sender], least);
+                    }
+                });
+                for(int rank = 0; rank < members; ++rank) {
+                    gmssst::set(gmsSST.trim_failed[me][rank], static_cast<bool>(curr_view->failed[rank]));
+                }
+            }
+            test_point("proposing");
+            publish(ballot);
+            test_point("proposed");
+        } else {
+            if(ballot_of(leader) != ballot) return;
+            copy_from(leader);
+            test_point("logging");
+            publish(ballot);
+            test_point("echoed");
+        }
+    }
+
+    int echoed = 0;
+    for(int rank = 0; rank < members; ++rank) {
+        if(ballot_of(rank) == ballot) {
+            ++echoed;
+        } else if(!curr_view->failed[rank]) {
+            return;
+        }
+    }
+    if(!is_majority(gmsSST, echoed)) return;
+    __atomic_store_n(&gmsSST.trim_ballot[me], DerechoSST::trim_decided, __ATOMIC_RELEASE);
+    gmsSST.put(gmsSST.trim_ballot);
+    finish();
 }
 
 void ViewManager::deliver_ragged_trim(DerechoSST& gmsSST) {
-    dbg_debug(vm_logger, "GlobalMin has been echoed by everyone for all {} subgroups this node is in", curr_view->my_subgroups.size());
-    for(const auto& subgroup_shard_pair : curr_view->my_subgroups) {
-        const subgroup_id_t subgroup_id = subgroup_shard_pair.first;
-        const uint32_t shard_num = subgroup_shard_pair.second;
-        const SubView& shard_view = curr_view->subgroup_shard_views.at(subgroup_id).at(shard_num);
-        node_id_t shard_leader = shard_view.members.at(
-                curr_view->subview_rank_of_shard_leader(subgroup_id, shard_num));
-        uint num_shard_senders = 0;
-        for(auto v : shard_view.is_sender) {
-            if(v) num_shard_senders++;
-        }
-        deliver_in_order(curr_view->rank_of(shard_leader), subgroup_id,
-                         curr_view->multicast_group->get_subgroup_settings()
-                                 .at(subgroup_id)
-                                 .num_received_offset,
-                         shard_view.members, num_shard_senders);
-    }
+    dbg_debug(vm_logger, "The ragged trim is final");
+    for_each_shard(*curr_view, [&](subgroup_id_t subgroup, uint32_t shard, const SubView&, uint32_t senders, uint32_t, uint32_t trim) {
+        const auto mine = curr_view->my_subgroups.find(subgroup);
+        if(!senders || mine == curr_view->my_subgroups.end() || mine->second != shard) return;
+        std::vector<int32_t> last(senders);
+        for(uint32_t sender = 0; sender < senders; ++sender) last[sender] = gmsSST.global_min[curr_view->my_rank][trim + sender];
+        curr_view->multicast_group->deliver_messages_upto(last, subgroup, senders);
+    });
+    test_point("delivered");
 
     // Wait for persistence to finish for messages delivered in RaggedEdgeCleanup before continuing
     auto persistence_finished_pred = [this](const DerechoSST& gmsSST) {
@@ -1473,7 +1624,8 @@ void ViewManager::deliver_ragged_trim(DerechoSST& gmsSST) {
                 // Skip non-ordered subgroups, they never do persistence
                 continue;
             }
-            message_id_t last_delivered_seq_num = gmsSST.delivered_num[curr_view->my_rank][subgroup_id];
+            // Null messages can follow it, and those are never persisted.
+            const message_id_t last_delivered_seq_num = curr_view->multicast_group->get_last_versioned_message(subgroup_id);
             // For each member of that shard...
             for(const node_id_t& shard_member :
                 curr_view->subgroup_shard_views.at(subgroup_id).at(shard_num).members) {
@@ -1481,7 +1633,7 @@ void ViewManager::deliver_ragged_trim(DerechoSST& gmsSST) {
                 // Check to see if the member persisted up to the ragged edge trim
                 if(!curr_view->failed[member_row]
                    && persistent::unpack_version<int32_t>(
-                              gmsSST.persisted_num[member_row][subgroup_id])
+                              __atomic_load_n(&gmsSST.persisted_num[member_row][subgroup_id], __ATOMIC_ACQUIRE))
                                       .second
                               < last_delivered_seq_num) {
                     dbg_trace(vm_logger, "Waiting for node {} to finish persisting update {}", shard_member, last_delivered_seq_num);
@@ -1511,29 +1663,30 @@ void ViewManager::finish_view_change(DerechoSST& gmsSST) {
     gmsSST.predicates.remove(leader_proposed_handle);
 
     const node_id_t my_id = curr_view->members[curr_view->my_rank];
+    const bool was_leader = active_leader;
+    test_point("finishing");
 
-    //Send the new view from the leader to non-leaders in the old view using the TCP sockets
-    if(active_leader) {
-        for(int i = 0; i < curr_view->num_members; ++i) {
-            if(i != curr_view->my_rank && !curr_view->failed[i]) {
-                LockedReference<std::unique_lock<std::mutex>, tcp::socket> member_socket
-                        = tcp_sockets.get_socket(curr_view->members[i]);
-                dbg_debug(vm_logger, "Sending node at {} the new view over the state-transfer socket", member_socket.get().get_remote_ip());
-                send_view(*next_view, member_socket.get());
-            }
-        }
-    } else {
-        //Standard procedure for receiving a View, copied from receive_view_and_leaders
-        const node_id_t leader_id = curr_view->members[curr_view->find_rank_of_leader()];
-        std::size_t size_of_view;
-        tcp_sockets.read(leader_id, reinterpret_cast<uint8_t*>(&size_of_view), sizeof(size_of_view));
-        dbg_debug(vm_logger, "Read size of view: {}. Receiving view from leader.", size_of_view);
-        uint8_t buffer[size_of_view];
-        tcp_sockets.read(leader_id, buffer, size_of_view);
-        next_view = mutils::from_bytes<View>(nullptr, buffer);
-        next_view->subgroup_type_order = subgroup_type_order;
-        next_view->my_rank = next_view->rank_of(my_id);
+    curr_view->multicast_group->finish_persistence(curr_view->failed);
+
+    // Every survivor has the same committed changes and the same trim, which
+    // names the failures to allow for. So each works out the next view alone and
+    // there is no leader to lose at this point.
+    curr_view->num_failed = 0;
+    for(int rank = 0; rank < curr_view->num_members; ++rank) {
+        curr_view->failed[rank] = gmsSST.trim_failed[curr_view->my_rank][rank];
+        curr_view->num_failed += curr_view->failed[rank];
     }
+    if(curr_view->failed[curr_view->my_rank]) {
+        throw derecho_exception("Some other node reported that I failed.  Node " + std::to_string(my_id) + " terminating.");
+    }
+    next_view = make_next_view(curr_view, gmsSST);
+    for(int rank = 0; rank < next_view->num_members; ++rank) {
+        const int old_rank = curr_view->rank_of(next_view->members[rank]);
+        const bool failed = old_rank >= 0 && curr_view->failed[old_rank];
+        next_view->num_failed += failed - next_view->failed[rank];
+        next_view->failed[rank] = failed;
+    }
+    make_subgroup_maps(subgroup_info, curr_view, *next_view);
 
     std::map<subgroup_id_t, SubgroupSettings> next_subgroup_settings;
     auto sizes = derive_subgroup_settings(*next_view, next_subgroup_settings);
@@ -1546,57 +1699,57 @@ void ViewManager::finish_view_change(DerechoSST& gmsSST) {
     vector_int64_2d old_shard_leaders_by_id = old_shard_leaders_by_new_ids(
             *curr_view, *next_view);
 
-    std::list<tcp::socket> joiner_sockets;
-    if(active_leader && next_view->joined.size() > 0) {
-        // If j joins have been committed, pop the next j sockets off
-        // proposed_join_sockets and send them the new View and old shard
-        // leaders list
-        for(std::size_t c = 0; c < next_view->joined.size(); ++c) {
-            dbg_debug(vm_logger, "Sending joining node {} the new view over the joiner socket", proposed_join_sockets.front().first);
-            send_view(*next_view, proposed_join_sockets.front().second);
-            std::size_t size_of_vector = mutils::bytes_size(old_shard_leaders_by_id);
-            dbg_debug(vm_logger, "Sending node {} the old shard leaders vector on the joiner socket. size_of_vector is {}", proposed_join_sockets.front().first, size_of_vector);
-            proposed_join_sockets.front().second.write(size_of_vector);
-            mutils::post_object([this](const uint8_t* bytes, std::size_t size) {
-                proposed_join_sockets.front().second.write(bytes, size);
-            },
+    // Only the leader that a joining node contacted can send it the view. If that
+    // leader has died the joining node gives up, and the next view removes it.
+    std::map<node_id_t, tcp::socket> joiner_sockets;
+    for(const node_id_t joiner : next_view->joined) {
+        const auto found = std::find_if(proposed_join_sockets.begin(), proposed_join_sockets.end(),
+                                        [&](const auto& entry) { return entry.first == joiner; });
+        if(found == proposed_join_sockets.end()) continue;
+        tcp::socket& joiner_socket = joiner_sockets.emplace(joiner, std::move(found->second)).first->second;
+        proposed_join_sockets.erase(found);
+        try {
+            dbg_debug(vm_logger, "Sending joining node {} the new view and the old shard leaders", joiner);
+            send_view(*next_view, joiner_socket);
+            joiner_socket.write(mutils::bytes_size(old_shard_leaders_by_id));
+            mutils::post_object([&](const uint8_t* bytes, std::size_t size) { joiner_socket.write(bytes, size); },
                                 old_shard_leaders_by_id);
-            // save the socket for the commit step
-            joiner_sockets.emplace_back(std::move(proposed_join_sockets.front().second));
-            proposed_join_sockets.pop_front();
+        } catch(tcp::socket_error&) {
+            lost_during_setup(joiner);
         }
+        test_point("sent view");
     }
 
     // Set up TCP connections to the joined nodes
     update_tcp_connections();
-    // After doing that, shard leaders can send them RPC objects over state_transfer_port
-    send_objects_to_new_members(old_shard_leaders_by_id);
+    test_point("connected");
+    // If every survivor of a shard has moved out of it, its old leader must send
+    // the state before the next step destroys it.
+    transfer_state(*next_view, old_shard_leaders_by_id, {}, false, true);
 
-    // Re-initialize this node's RPC objects, which includes receiving them
-    // from shard leaders if it is newly a member of a subgroup
+    // Re-initialize this node's RPC objects. This calls transfer_state to receive
+    // the state of any new ones, and to send that of the rest to new members.
     dbg_debug(vm_logger, "Receiving state for local Replicated Objects");
     initialize_subgroup_objects(my_id, *next_view, old_shard_leaders_by_id);
 
     // Once state transfer completes, we can tell joining clients to commit the view
-    if(active_leader) {
-        for(auto& joiner_socket : joiner_sockets) {
-            //Eventually, we could check for success here and abort the view if a node failed
-            dbg_debug(vm_logger, "Sending node at {} a PREPARE message on the joiner socket", joiner_socket.get_remote_ip());
-            joiner_socket.write(CommitMessage::PREPARE);
+    for(const CommitMessage message : {CommitMessage::PREPARE, CommitMessage::COMMIT}) {
+        for(auto& joiner : joiner_sockets) {
+            try {
+                joiner.second.write(message);
+            } catch(tcp::socket_error&) {
+                lost_during_setup(joiner.first);
+            }
         }
-        for(auto& joiner_socket : joiner_sockets) {
-            dbg_debug(vm_logger, "Sending node at {} a COMMIT message, then closing the joiner socket", joiner_socket.get_remote_ip());
-            joiner_socket.write(CommitMessage::COMMIT);
-        }
-        joiner_sockets.clear();
     }
+    joiner_sockets.clear();
+    test_point("transferred");
 
     // Delete the last three GMS predicates from the old SST in preparation for deleting it
     gmsSST.predicates.remove(leader_committed_handle);
     gmsSST.predicates.remove(leader_suspicion_handle);
     gmsSST.predicates.remove(follower_suspicion_handle);
 
-    dbg_trace(vm_logger, "Old SST state at end of view {}: {}", curr_view->vid, gmsSST.to_string());
     dbg_debug(vm_logger, "Starting creation of new SST and DerechoGroup for view {}", next_view->vid);
     for(const node_id_t failed_node_id : next_view->departed) {
         dbg_debug(vm_logger, "Removing global TCP connections for failed node {} from RDMC and SST", failed_node_id);
@@ -1608,31 +1761,16 @@ void ViewManager::finish_view_change(DerechoSST& gmsSST) {
         sst::remove_node(failed_node_id);
     }
     // if new members have joined, tell RDMC and SST to add socket connections to them
-    for(std::size_t i = 0; i < next_view->joined.size(); ++i) {
-        // The new members will be the last joined.size() elements of the members lists
-        int joiner_rank = next_view->num_members - next_view->joined.size() + i;
-        dbg_debug(vm_logger, "Adding global TCP connections to node {}, at IP {} and port {}", next_view->members[joiner_rank], next_view->member_ips_and_ports[joiner_rank].ip_address, next_view->member_ips_and_ports[joiner_rank].rdmc_port);
-
+    for(const bool rdmc : {true, false}) {
+        for(const node_id_t joiner : next_view->joined) {
+            const IpAndPorts& address = next_view->member_ips_and_ports[next_view->rank_of(joiner)];
+            const std::pair<ip_addr_t, uint16_t> endpoint(address.ip_address, rdmc ? address.rdmc_port : address.sst_port);
 #ifdef USE_VERBS_API
-        rdma::impl::verbs_add_connection(
-                next_view->members[joiner_rank],
-                {next_view->member_ips_and_ports[joiner_rank].ip_address,
-                 next_view->member_ips_and_ports[joiner_rank].rdmc_port});
+            const bool added = rdmc ? rdma::impl::verbs_add_connection(joiner, endpoint) : sst::add_node(joiner, endpoint);
 #else
-        if(!rdma::impl::lf_add_connection(
-                   next_view->members[joiner_rank],
-                   {next_view->member_ips_and_ports[joiner_rank].ip_address,
-                    next_view->member_ips_and_ports[joiner_rank].rdmc_port})) {
-            dbg_warn(vm_logger, "Failed to add an RDMC TCP connection to new node {}", next_view->members[joiner_rank]);
-        }
+            const bool added = rdmc ? rdma::impl::lf_add_connection(joiner, endpoint) : sst::add_node(joiner, endpoint);
 #endif
-    }
-    for(std::size_t i = 0; i < next_view->joined.size(); ++i) {
-        int joiner_rank = next_view->num_members - next_view->joined.size() + i;
-        if(!sst::add_node(next_view->members[joiner_rank],
-                          {next_view->member_ips_and_ports[joiner_rank].ip_address,
-                           next_view->member_ips_and_ports[joiner_rank].sst_port})) {
-            dbg_warn(vm_logger, "Failed to add an SST TCP connection to new node {}", next_view->members[joiner_rank]);
+            if(!added) lost_during_setup(joiner);
         }
     }
 
@@ -1640,16 +1778,18 @@ void ViewManager::finish_view_change(DerechoSST& gmsSST) {
     transition_multicast_group(next_subgroup_settings, new_num_received_size, new_slot_size, new_index_field_size);
     dbg_debug(vm_logger, "Done setting up SST and MulticastGroup for view {}; about to do a sync_with_members()", next_view->vid);
 
+    test_point("rebuilt");
     // New members can now proceed to view_manager.finish_setup(), which will call put() and sync()
     next_view->gmsSST->push_row_except_slots();
     next_view->gmsSST->sync_with_members();
+    // Until now the old group's heartbeat has shown the others that we are alive.
+    curr_view->multicast_group.reset();
     {
         lock_guard_t old_views_lock(old_views_mutex);
         old_views.push(std::move(curr_view));
         old_views_cv.notify_all();
     }
     curr_view = std::move(next_view);
-    dbg_trace(vm_logger, "New SST in view {}: {}", curr_view->vid, curr_view->gmsSST->to_string());
 
     if(any_persistent_objects) {
         // Write the new view to disk before using it
@@ -1660,14 +1800,20 @@ void ViewManager::finish_view_change(DerechoSST& gmsSST) {
     last_suspected.assign(curr_view->members.size(), false);
 
     // Register predicates in the new view
+    active_leader = was_leader && curr_view->my_rank == 0;
     register_predicates();
-
-    // If there are already some failed members in the new view, we'll need to
-    // immediately start another view change; don't let any multicasts start
-    if(std::find(curr_view->failed.begin(), curr_view->failed.end(), true)
-       != curr_view->failed.end()) {
-        curr_view->wedge();
+    if(!active_leader && curr_view->my_rank == 0) {
+        // The leader that proposed this view has died. It may have told others
+        // about changes that we have not seen.
+        curr_view->gmsSST->predicates.insert([](const DerechoSST&) { return true; },
+                                             [this](DerechoSST& sst) { new_leader_takeover(sst); },
+                                             sst::PredicateType::ONE_TIME);
     }
+
+    // If members have already failed we need another view change at once. Report
+    // them as new suspicions, which also chooses a new leader if one is needed.
+    // Don't let any multicasts start.
+    if(suspect_lost_members()) curr_view->wedge();
 
     dbg_debug(vm_logger, "Delivering new-view upcalls for view {}", curr_view->vid);
     // Announce the new view to the application
@@ -1677,6 +1823,7 @@ void ViewManager::finish_view_change(DerechoSST& gmsSST) {
 
     curr_view->gmsSST->start_predicate_evaluation();
     view_change_cv.notify_all();
+    test_point("installed");
     dbg_debug(vm_logger, "Done with view change to view {}", curr_view->vid);
 }
 
@@ -1694,9 +1841,9 @@ void ViewManager::construct_multicast_group(const UserMessageCallbacks& callback
     curr_view->gmsSST = std::make_shared<DerechoSST>(
             sst::SSTParams(
                     curr_view->members, curr_view->members[curr_view->my_rank],
-                    [this](const uint32_t node_id) { report_failure(node_id); },
+                    [this, vid = curr_view->vid](const uint32_t node_id) { report_failure_in_view(vid, node_id); },
                     curr_view->failed, false),
-            num_subgroups, signature_size, num_received_size, slot_size, index_field_size);
+            num_subgroups, signature_size, num_received_size, compute_trim_size(*curr_view), slot_size, index_field_size);
 
     curr_view->multicast_group = std::make_unique<MulticastGroup>(
             curr_view->members, curr_view->members[curr_view->my_rank],
@@ -1714,17 +1861,15 @@ void ViewManager::transition_multicast_group(
     next_view->gmsSST = std::make_shared<DerechoSST>(
             sst::SSTParams(
                     next_view->members, next_view->members[next_view->my_rank],
-                    [this](const uint32_t node_id) { report_failure(node_id); },
+                    [this, vid = next_view->vid](const uint32_t node_id) { report_failure_in_view(vid, node_id); },
                     next_view->failed, false),
-            num_subgroups, signature_size, new_num_received_size, new_slot_size, new_index_field_size);
+            num_subgroups, signature_size, new_num_received_size, compute_trim_size(*next_view), new_slot_size, new_index_field_size);
 
     next_view->multicast_group = std::make_unique<MulticastGroup>(
             next_view->members, next_view->members[next_view->my_rank],
             next_view->gmsSST, std::move(*curr_view->multicast_group), num_subgroups,
             new_subgroup_settings,
             next_view->failed);
-
-    curr_view->multicast_group.reset();
 
     // Initialize this node's row in the new SST
     int changes_installed = next_view->joined.size() + next_view->departed.size();
@@ -1803,7 +1948,8 @@ std::vector<int> ViewManager::process_suspicions(DerechoSST& gmsSST) {
     int num_departed = 0;
     // Aggregate suspicions into gmsSST[myRank].Suspected;
     for(int r = 0; r < curr_view->num_members; r++) {
-        for(int who = 0; who < curr_view->num_members; who++) {
+        // A member that was only paused may suspect everyone when it wakes up.
+        for(int who = 0; who < curr_view->num_members && !curr_view->failed[r]; who++) {
             gmssst::set(gmsSST.suspected[my_rank][who],
                         gmsSST.suspected[my_rank][who] || gmsSST.suspected[r][who]);
         }
@@ -1836,8 +1982,8 @@ std::vector<int> ViewManager::process_suspicions(DerechoSST& gmsSST) {
             curr_view->multicast_group->wedge();
             gmssst::set(gmsSST.wedged[my_rank], true);
             //Synchronize Vc.failed with gmsSST.suspected
+            if(!curr_view->failed[curr_rank]) curr_view->num_failed++;
             curr_view->failed[curr_rank] = true;
-            curr_view->num_failed++;
 
             if(!gmsSST.rip[my_rank] && curr_view->num_failed != 0
                && (curr_view->num_failed - num_departed >= (curr_view->num_members - num_departed + 1) / 2)) {
@@ -1869,42 +2015,152 @@ void ViewManager::send_view(const View& new_view, tcp::socket& client_socket) {
     mutils::post_object(bind_socket_write, new_view);
 }
 
-void ViewManager::send_objects_to_new_members(const vector_int64_2d& old_shard_leaders) {
-    node_id_t my_id = next_view->members[next_view->my_rank];
-    for(subgroup_id_t subgroup_id = 0; subgroup_id < old_shard_leaders.size(); ++subgroup_id) {
-        for(uint32_t shard = 0; shard < old_shard_leaders[subgroup_id].size(); ++shard) {
-            //if I was the leader of the shard in the old view...
-            if(my_id == old_shard_leaders[subgroup_id][shard]) {
-                //send its object state to the new members
-                for(node_id_t shard_joiner : next_view->subgroup_shard_views[subgroup_id][shard].joined) {
-                    if(shard_joiner != my_id) {
-                        send_subgroup_object(subgroup_id, shard_joiner);
-                    }
-                }
-            }
-        }
+std::vector<node_id_t> ViewManager::get_state_donors(const View& view, subgroup_id_t subgroup_id, uint32_t shard,
+                                                     int64_t leader, bool total_restart) {
+    if(leader < 0) return {};
+    // After a total restart only the chosen leader is sure to have the whole log.
+    if(total_restart) return {static_cast<node_id_t>(leader)};
+    std::vector<node_id_t> donors;
+    const SubView& members = view.subgroup_shard_views.at(subgroup_id).at(shard);
+    for(const node_id_t member : members.members) {
+        const bool joined = std::find(members.joined.begin(), members.joined.end(), member) != members.joined.end();
+        if(!joined && !view.failed[view.rank_of(member)]) donors.push_back(member);
     }
+    if(donors.empty()) donors.push_back(leader);
+    return donors;
 }
 
-/* Note for the future: Since this "send" requires first receiving the log tail length,
- * it's really a blocking receive-then-send. Since all nodes call send_subgroup_object
- * before initialize_subgroup_objects, there's a small chance of a deadlock: node A could
- * be attempting to send an object to node B at the same time as B is attempting to send a
- * different object to A, and neither node will be able to send the log tail length that
- * the other one is waiting on. */
-void ViewManager::send_subgroup_object(subgroup_id_t subgroup_id, node_id_t new_node_id) {
-    LockedReference<std::unique_lock<std::mutex>, tcp::socket> joiner_socket = tcp_sockets.get_socket(new_node_id);
-    assert(subgroup_objects.find(subgroup_id) != subgroup_objects.end());
-    ReplicatedObject* subgroup_object = subgroup_objects.at(subgroup_id);
-    if(subgroup_object->is_persistent()) {
-        //First, read the log tail length sent by the joining node
-        persistent::version_t persistent_log_length = 0;
-        joiner_socket.get().read(persistent_log_length);
-        persistent::PersistentRegistry::setEarliestVersionToSerialize(persistent_log_length);
-        dbg_debug(vm_logger, "Got log tail length {} from {}", persistent_log_length, joiner_socket.get().get_remote_ip());
+/*
+ * A member that needs the state of a shard asks one donor at a time, and tells
+ * all of them once it has it. Each node answers and asks at the same time, and
+ * takes messages from anyone in any order, because nodes can depend on each
+ * other in both directions. Writes go through one thread per peer, so that this
+ * thread never stops reading.
+ */
+void ViewManager::transfer_state(const View& view, const vector_int64_2d& old_shard_leaders,
+                                 const std::set<std::pair<subgroup_id_t, node_id_t>>& wanted,
+                                 bool total_restart, bool departing) {
+    enum Kind : uint32_t { request, object, received };
+    using Frame = StateTransferFrame;
+    const node_id_t my_id = getConfUInt32(Conf::DERECHO_LOCAL_ID);
+    // Members that still have to say that they have the state this node holds
+    std::set<std::pair<node_id_t, subgroup_id_t>> unanswered;
+    // The donors of each subgroup that this node still needs, starting with the one it has asked
+    std::map<subgroup_id_t, std::pair<std::vector<node_id_t>, std::size_t>> missing;
+    for(subgroup_id_t subgroup = 0; subgroup < old_shard_leaders.size(); ++subgroup) {
+        const bool is_wanted = std::any_of(wanted.begin(), wanted.end(), [&](const auto& entry) { return entry.first == subgroup; });
+        for(uint32_t shard = 0; shard < old_shard_leaders[subgroup].size(); ++shard) {
+            const auto donors = get_state_donors(view, subgroup, shard, old_shard_leaders[subgroup][shard], total_restart);
+            const SubView& members = view.subgroup_shard_views.at(subgroup).at(shard);
+            const bool member = members.rank_of(my_id) != -1;
+            if(std::find(donors.begin(), donors.end(), my_id) != donors.end() && (total_restart || departing == !member)) {
+                for(const node_id_t peer : total_restart ? members.members : members.joined) {
+                    if(peer != my_id && tcp_sockets.contains_node(peer)) unanswered.emplace(peer, subgroup);
+                }
+            }
+            if(is_wanted && member) missing[subgroup] = {donors, 0};
+        }
     }
-    dbg_debug(vm_logger, "Sending Replicated Object state for subgroup {} to node {} over the state-transfer socket", subgroup_id, new_node_id);
-    subgroup_object->send_object(joiner_socket.get());
+
+    std::map<node_id_t, std::future<void>> writing;
+    const auto write_to = [&](node_id_t peer, std::function<void(tcp::socket&)> action) {
+        tcp::socket* socket = tcp_sockets.find_socket(peer);
+        if(!socket) return;
+        std::future<void> previous = std::move(writing[peer]);
+        writing[peer] = std::async(std::launch::async, [socket, action, previous = std::move(previous)]() mutable {
+            if(previous.valid()) previous.wait();
+            try {
+                action(*socket);
+            } catch(tcp::socket_error&) {
+                // The reading side finds out too.
+            }
+        });
+    };
+    const auto ask = [&](subgroup_id_t subgroup) {
+        auto& [donors, next] = missing.at(subgroup);
+        while(next < donors.size() && !tcp_sockets.contains_node(donors[next])) ++next;
+        if(next == donors.size()) {
+            throw derecho_exception("Fatal error: every node with the state of subgroup " + std::to_string(subgroup) + " failed during state transfer!");
+        }
+        ReplicatedObject* state = subgroup_objects.at(subgroup);
+        const int64_t log_tail = state->is_persistent() ? state->get_minimum_latest_persisted_version() : persistent::INVALID_VERSION;
+        dbg_debug(vm_logger, "Asking node {} for the state of subgroup {} after version {}", donors[next], subgroup, log_tail);
+        write_to(donors[next], [=](tcp::socket& socket) { socket.write(Frame{request, subgroup, log_tail}); });
+    };
+    // Returns false for a message that belongs to the other phase of this view change
+    const auto handle = [&](node_id_t peer, const Frame& frame) {
+        const subgroup_id_t subgroup = frame.subgroup;
+        if(frame.kind == object) {
+            tcp::socket& socket = *tcp_sockets.find_socket(peer);
+            std::size_t size;
+            socket.read(size);
+            auto buffer = std::make_unique<uint8_t[]>(size);
+            socket.read(buffer.get(), size);
+            subgroup_objects.at(subgroup)->receive_object(buffer.get());
+            for(const node_id_t donor : missing.at(subgroup).first) {
+                write_to(donor, [=](tcp::socket& socket) { socket.write(Frame{received, subgroup, 0}); });
+            }
+            missing.erase(subgroup);
+            return true;
+        }
+        if(!unanswered.count({peer, subgroup})) return false;
+        if(frame.kind == received) {
+            unanswered.erase({peer, subgroup});
+            return true;
+        }
+        ReplicatedObject* state = subgroup_objects.at(subgroup);
+        dbg_debug(vm_logger, "Sending the state of subgroup {} after version {} to node {}", subgroup, frame.value, peer);
+        write_to(peer, [=, log_tail = frame.value](tcp::socket& socket) {
+            if(state->is_persistent()) persistent::PersistentRegistry::setEarliestVersionToSerialize(log_tail);
+            socket.write(Frame{object, subgroup, 0});
+            state->send_object(socket);
+        });
+        return true;
+    };
+    const auto lose = [&](node_id_t peer) {
+        lost_during_setup(peer);
+        for(auto it = unanswered.lower_bound({peer, 0}); it != unanswered.end() && it->first == peer;) it = unanswered.erase(it);
+        for(auto& entry : missing) {
+            auto& [donors, next] = entry.second;
+            if(donors[next] == peer) {
+                ++next;
+                ask(entry.first);
+            }
+        }
+    };
+
+    for(const auto& entry : missing) ask(entry.first);
+    for(auto& early : std::exchange(early_state_frames, {})) {
+        if(!handle(early.first, early.second)) early_state_frames.push_back(early);
+    }
+    while(!unanswered.empty() || !missing.empty()) {
+        std::set<node_id_t> peers;
+        for(const auto& entry : unanswered) peers.insert(entry.first);
+        for(const auto& entry : missing) peers.insert(entry.second.first[entry.second.second]);
+        bool idle = true;
+        for(const node_id_t peer : peers) {
+            tcp::socket* socket = tcp_sockets.find_socket(peer);
+            const bool gone = !socket || socket->is_closed() || has_failed(peer);
+            try {
+                if(socket && socket->probe()) {
+                    Frame frame;
+                    socket->read(frame);
+                    if(!handle(peer, frame)) early_state_frames.emplace_back(peer, frame);
+                } else if(gone) {
+                    lose(peer);
+                } else {
+                    continue;
+                }
+            } catch(tcp::socket_error&) {
+                lose(peer);
+            }
+            idle = false;
+            break;
+        }
+        if(idle) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for(auto& entry : writing) entry.second.wait();
+    if(!departing) early_state_frames.clear();
 }
 
 void ViewManager::update_tcp_connections() {
@@ -1918,8 +2174,8 @@ void ViewManager::update_tcp_connections() {
                                  next_view->member_ips_and_ports[next_view->rank_of(joiner_id)].state_transfer_port})) {
             dbg_debug(vm_logger, "Established a state-transfer TCP connection to node {}", joiner_id);
         } else {
-            // This should be handled better: Mark the joining node as failed and immediately start another view change
-            dbg_warn(vm_logger, "Failed to establish a TCP connection to joining node {}", joiner_id);
+            // The next view will remove it again.
+            lost_during_setup(joiner_id);
         }
     }
 }
@@ -2106,7 +2362,6 @@ std::unique_ptr<View> ViewManager::make_next_view(const std::unique_ptr<View>& c
     // the logger will exist by the time this static variable is initialized
     static std::shared_ptr<spdlog::logger> static_vm_logger = spdlog::get(LoggerFactory::VIEWMANAGER_LOGGER_NAME);
     const int32_t my_rank = curr_view->my_rank;
-    const int32_t leader_rank = curr_view->find_rank_of_leader();
     std::set<int> leave_ranks;
     std::set<int> next_leave_ranks;
     std::vector<int> join_indexes;
@@ -2114,8 +2369,8 @@ std::unique_ptr<View> ViewManager::make_next_view(const std::unique_ptr<View>& c
     // changes and sorting them into joins and leaves. Changes after the end_of_view
     // marker won't be installed yet, but leaves should be marked as "failed" in the
     // next view so that the SST doesn't attempt to set up connections with them.
-    const int valid_changes = gmsSST.num_changes[leader_rank]
-                              - gmsSST.num_installed[leader_rank];
+    const int valid_changes = gmsSST.num_changes[my_rank]
+                              - gmsSST.num_installed[my_rank];
     bool end_of_view_found = false;
     for(int change_index = 0; change_index < valid_changes; change_index++) {
         node_id_t change_id = gmsSST.changes[my_rank][change_index].change_id;
@@ -2237,6 +2492,7 @@ vector_int64_2d ViewManager::old_shard_leaders_by_new_ids(const View& curr_view,
 
 bool ViewManager::suspected_not_equal(const DerechoSST& gmsSST, const std::vector<bool>& old) {
     for(unsigned int r = 0; r < gmsSST.get_num_rows(); r++) {
+        if(old[r]) continue;
         for(size_t who = 0; who < gmsSST.suspected.size(); who++) {
             if(gmsSST.suspected[r][who] && !old[who]) {
                 return true;
@@ -2284,18 +2540,31 @@ bool ViewManager::end_of_view_committed(const DerechoSST& gmsSST, const int rank
     return false;
 }
 
-int ViewManager::min_acked(const DerechoSST& gmsSST, const std::vector<char>& failed) {
-    int myRank = gmsSST.get_local_index();
-    int min_num_acked = gmsSST.num_acked[myRank];
-    for(size_t n = 0; n < failed.size(); n++) {
-        if(!failed[n]) {
-            // copy to avoid race condition and non-volatile based optimizations
-            int num_acked_copy = gmsSST.num_acked[n];
-            min_num_acked = std::min(min_num_acked, num_acked_copy);
+int ViewManager::agreed_changes(const DerechoSST& gmsSST, const View& curr_view) {
+    const int my_rank = curr_view.my_rank;
+    const int length = gmsSST.num_changes[my_rank] - gmsSST.num_installed[my_rank];
+    int batch = 0;
+    while(batch < length && !gmsSST.changes[my_rank][batch].end_of_view) ++batch;
+    if(batch >= length) return gmsSST.num_installed[my_rank];
+    ++batch;
+    const int last_change = gmsSST.num_installed[my_rank] + batch;
+    for(int rank = 0; rank < curr_view.num_members; ++rank) {
+        if(curr_view.failed[rank]) continue;
+        if(__atomic_load_n(&gmsSST.num_acked[rank], __ATOMIC_ACQUIRE) < last_change
+           || !same_changes(gmsSST, my_rank, rank, batch)) {
+            return gmsSST.num_installed[my_rank];
         }
     }
+    return last_change;
+}
 
-    return min_num_acked;
+bool ViewManager::same_changes(const DerechoSST& gmsSST, const int rank, const int other_rank, const int length) {
+    for(int i = 0; i < length; ++i) {
+        const auto& change = gmsSST.changes[rank][i];
+        const auto& other = gmsSST.changes[other_rank][i];
+        if(change.change_id != other.change_id || change.end_of_view != other.end_of_view) return false;
+    }
+    return true;
 }
 
 bool ViewManager::previous_leaders_suspected(const DerechoSST& gmsSST, const View& curr_view) {
@@ -2387,123 +2656,16 @@ bool ViewManager::copy_prior_leader_proposals(DerechoSST& gmsSST) {
     return prior_changes_found;
 }
 
-void ViewManager::leader_ragged_edge_cleanup(const subgroup_id_t subgroup_num,
-                                             const uint32_t num_received_offset,
-                                             const std::vector<node_id_t>& shard_members,
-                                             uint num_shard_senders) {
-    dbg_debug(vm_logger, "Running leader RaggedEdgeCleanup for subgroup {}", subgroup_num);
-    View& Vc = *curr_view;
-    int myRank = Vc.my_rank;
-    bool found = false;
-    //Look to see if another node (i.e. a previous leader) has already set global_min_ready
-    for(uint n = 0; n < shard_members.size() && !found; n++) {
-        const auto node_id = shard_members[n];
-        const auto node_rank = Vc.rank_of(node_id);
-        if(Vc.gmsSST->global_min_ready[node_rank][subgroup_num]) {
-            //Copy this shard's slice of global_min, starting at num_received_offset
-            gmssst::set(&Vc.gmsSST->global_min[myRank][num_received_offset],
-                        &Vc.gmsSST->global_min[node_rank][num_received_offset], num_shard_senders);
-            found = true;
-        }
-    }
-
-    if(!found) {
-        //Compute the global_min for this shard
-        for(uint n = 0; n < num_shard_senders; n++) {
-            int min_num_received = Vc.gmsSST->num_received[myRank][num_received_offset + n];
-            for(uint r = 0; r < shard_members.size(); r++) {
-                auto node_rank = Vc.rank_of(shard_members[r]);
-                if(!Vc.failed[node_rank]) {
-                    int num_received_copy = Vc.gmsSST->num_received[node_rank][num_received_offset + n];
-                    min_num_received = std::min(min_num_received, num_received_copy);
-                }
-            }
-
-            gmssst::set(Vc.gmsSST->global_min[myRank][num_received_offset + n], min_num_received);
-        }
-    }
-
-    dbg_debug(vm_logger, "Shard leader for subgroup {} finished computing global_min", subgroup_num);
-    gmssst::set(Vc.gmsSST->global_min_ready[myRank][subgroup_num], true);
-    Vc.gmsSST->put(
-            Vc.multicast_group->get_shard_sst_indices(subgroup_num),
-            (uint8_t*)std::addressof(Vc.gmsSST->global_min[0][num_received_offset]) - Vc.gmsSST->getBaseAddress(),
-            sizeof(Vc.gmsSST->global_min[0][num_received_offset]) * num_shard_senders);
-    Vc.gmsSST->put(Vc.multicast_group->get_shard_sst_indices(subgroup_num),
-                   Vc.gmsSST->global_min_ready, subgroup_num);
-
-    if(any_persistent_objects) {
-        log_ragged_trim(myRank, subgroup_num, num_received_offset, num_shard_senders);
-    }
-}
-
-void ViewManager::follower_ragged_edge_cleanup(
-        const subgroup_id_t subgroup_num, uint shard_leader_rank,
-        const uint32_t num_received_offset,
-        uint num_shard_senders) {
-    const View& Vc = *curr_view;
-    int myRank = Vc.my_rank;
-    dbg_debug(vm_logger, "Running follower RaggedEdgeCleanup for subgroup {}", subgroup_num);
-    // Learn the leader's ragged trim, log it, and echo it before acting upon it
-    if(any_persistent_objects) {
-        log_ragged_trim(shard_leader_rank, subgroup_num, num_received_offset, num_shard_senders);
-    }
-    //Copy this shard's slice of global_min, starting at num_received_offset
-    gmssst::set(&Vc.gmsSST->global_min[myRank][num_received_offset],
-                &Vc.gmsSST->global_min[shard_leader_rank][num_received_offset],
-                num_shard_senders);
-    gmssst::set(Vc.gmsSST->global_min_ready[myRank][subgroup_num], true);
-    Vc.gmsSST->put(
-            Vc.multicast_group->get_shard_sst_indices(subgroup_num),
-            (uint8_t*)std::addressof(Vc.gmsSST->global_min[0][num_received_offset]) - Vc.gmsSST->getBaseAddress(),
-            sizeof(Vc.gmsSST->global_min[0][num_received_offset]) * num_shard_senders);
-    Vc.gmsSST->put(Vc.multicast_group->get_shard_sst_indices(subgroup_num),
-                   Vc.gmsSST->global_min_ready, subgroup_num);
-}
-
-void ViewManager::deliver_in_order(const int shard_leader_rank,
-                                   const uint32_t subgroup_num, const uint32_t num_received_offset,
-                                   const std::vector<node_id_t>& shard_members, uint num_shard_senders) {
-    // Ragged cleanup is finished, deliver in the implied order
-    const View& Vc = *curr_view;
-    std::vector<int32_t> max_received_indices(num_shard_senders);
-    whenlog(std::stringstream delivery_order);
-    whenlog(if(LoggerFactory::getDefaultLogger()->should_log(spdlog::level::debug)) {
-        delivery_order << "Subgroup " << subgroup_num
-                       << ", shard " << Vc.my_subgroups.at(subgroup_num)
-                       << " ";
+void ViewManager::log_ragged_trim(int32_t ballot) {
+    const int me = curr_view->my_rank;
+    for_each_shard(*curr_view, [&](subgroup_id_t subgroup, uint32_t shard, const SubView&, uint32_t senders, uint32_t, uint32_t trim) {
+        // A shard with no survivors has no trim. A restart must use what its members have on disk.
+        if(!senders || curr_view->gmsSST->global_min[me][trim] == no_trim) return;
+        std::vector<int32_t> last(senders);
+        for(uint32_t sender = 0; sender < senders; ++sender) last[sender] = curr_view->gmsSST->global_min[me][trim + sender];
+        RaggedTrim record{subgroup, shard, curr_view->vid, ballot, last};
+        persistent::saveObject(record, ragged_trim_filename(subgroup, shard).c_str());
     });
-    for(uint sender_rank = 0; sender_rank < num_shard_senders; sender_rank++) {
-        whenlog(if(LoggerFactory::getDefaultLogger()->should_log(spdlog::level::debug)) {
-            //This only works if every member is a sender, otherwise the rank will be wrong
-            delivery_order << shard_members[sender_rank]
-                           << ":0..."
-                           << Vc.gmsSST->global_min[shard_leader_rank][num_received_offset + sender_rank]
-                           << " ";
-        });
-        max_received_indices[sender_rank]
-                = Vc.gmsSST->global_min[shard_leader_rank][num_received_offset + sender_rank];
-    }
-    dbg_debug(vm_logger, "Delivering ragged-edge messages in order: {}", delivery_order.str());
-    Vc.multicast_group->deliver_messages_upto(max_received_indices, subgroup_num, num_shard_senders);
-}
-
-void ViewManager::log_ragged_trim(const int shard_leader_rank,
-                                  const subgroup_id_t subgroup_num,
-                                  const uint32_t num_received_offset,
-                                  const uint num_shard_senders) {
-    //Copy this shard's slice of global_min into a new vector
-    std::vector<int32_t> max_received_indices(num_shard_senders);
-    for(uint sender_rank = 0; sender_rank < num_shard_senders; sender_rank++) {
-        max_received_indices[sender_rank]
-                = curr_view->gmsSST->global_min[shard_leader_rank][num_received_offset + sender_rank];
-    }
-    uint32_t shard_num = curr_view->my_subgroups.at(subgroup_num);
-    RaggedTrim trim_log{subgroup_num, shard_num, curr_view->vid,
-                        static_cast<int32_t>(curr_view->members[curr_view->find_rank_of_leader()]),
-                        max_received_indices};
-    persistent::saveObject(trim_log, ragged_trim_filename(subgroup_num, shard_num).c_str());
-    dbg_debug(vm_logger, "Done logging ragged trim to disk for subgroup {}", subgroup_num);
 }
 
 /* ------------- 4. Public-Interface methods of ViewManager ------------- */
@@ -2673,8 +2835,9 @@ void ViewManager::barrier_sync() {
 }
 
 SharedLockedReference<View> ViewManager::get_current_view() {
+    shared_lock_t held(view_mutex);
     assert(curr_view);
-    return SharedLockedReference<View>(*curr_view, view_mutex);
+    return SharedLockedReference<View>(*curr_view, std::move(held));
 }
 
 View& ViewManager::unsafe_get_current_view() {
@@ -2683,12 +2846,13 @@ View& ViewManager::unsafe_get_current_view() {
 }
 
 SharedLockedReference<const View> ViewManager::get_current_or_restart_view() {
+    shared_lock_t held(view_mutex);
     if(restart_leader_state_machine) {
         //If this node is the restart leader, the "current view" that it's trying to set up is actually
         //the restart view from RestartLeaderState, not curr_view.
-        return SharedLockedReference<const View>(restart_leader_state_machine->get_restart_view(), view_mutex);
+        return SharedLockedReference<const View>(restart_leader_state_machine->get_restart_view(), std::move(held));
     } else {
-        return SharedLockedReference<const View>(*curr_view, view_mutex);
+        return SharedLockedReference<const View>(*curr_view, std::move(held));
     }
 }
 

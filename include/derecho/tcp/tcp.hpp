@@ -83,6 +83,8 @@ class socket {
     friend class connection_listener;
     std::string remote_ip;
     uint16_t remote_port;
+    std::function<bool()> give_up;
+    void await(short events) const;
 
 public:
     /**
@@ -111,6 +113,14 @@ public:
      * @return True if the socket is empty (not connected), false otherwise
      */
     bool is_empty() const noexcept;
+    /**
+     * Installs a check that blocked reads and writes call every 50 ms. Once it
+     * returns true they throw incomplete_read_error or socket_io_error, so that
+     * a peer that stopped without closing its connection cannot block us.
+     */
+    void set_give_up(std::function<bool()> check) { give_up = std::move(check); }
+    /** True once the peer has closed its end, even if unread data remains. */
+    bool is_closed() const noexcept;
     /**
      * @return The local IP address this socket is bound to.
      * @throw socket_io_error if getsockname() fails.

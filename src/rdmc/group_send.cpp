@@ -63,6 +63,14 @@ void polling_group::initialize_message_types() {
         if(g) g->receive_ready_for_block(immediate, parsed_tag.target);
     };
 
+#ifndef USE_VERBS_API
+    rdma::impl::lf_set_error_handler([find_group](uint64_t tag) {
+        const ParsedTag parsed_tag = parse_tag(tag);
+        shared_ptr<group> g = find_group(parsed_tag.group_number);
+        if(g) static_cast<polling_group*>(g.get())->report_broken(parsed_tag.target);
+    });
+#endif
+
     message_types.data_block = message_type("rdmc.data_block", send_data_block, receive_data_block);
     message_types.ready_for_block = message_type(
             "rdmc.ready_for_block", send_ready_for_block, receive_ready_for_block);
@@ -82,9 +90,16 @@ polling_group::polling_group(uint16_t _group_number, size_t _block_size,
     }
 
     auto connections = transfer_schedule->get_connections();
+    // Live members make these calls in the same order, so finish them all even
+    // if one member has died. Otherwise the others would wait for this node.
     for(auto c : connections) {
-        connect(c);
+        try {
+            connect(c);
+        } catch(rdma::connection_broken&) {
+            unreachable.push_back(members[c]);
+        }
     }
+    if(!unreachable.empty()) return;
 
     if(member_index > 0) {
         auto transfer = transfer_schedule->get_first_block(num_blocks);
@@ -448,14 +463,14 @@ void polling_group::connect(uint32_t neighbor) {
 #else
     // Decide whether the endpoint will act as a server in the connection
     bool is_lf_server = members[member_index] < members[neighbor];
-    endpoints.emplace(neighbor, endpoint(members[neighbor], is_lf_server));
+    endpoints.emplace(neighbor, endpoint(members[neighbor], is_lf_server)).first->second.set_group_state(state);
 
     auto post_recv = [this, neighbor](rdma::endpoint* ep) {
         ep->post_empty_recv(form_tag(group_number, neighbor),
                             message_types.ready_for_block);
     };
 
-    rfb_endpoints.emplace(neighbor, endpoint(members[neighbor], is_lf_server, post_recv));
+    rfb_endpoints.emplace(neighbor, endpoint(members[neighbor], is_lf_server, post_recv)).first->second.set_group_state(state);
 #endif
 }
 

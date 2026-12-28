@@ -77,6 +77,12 @@ bool create_group(uint16_t group_number, std::vector<uint32_t> members,
                   failure_callback_t failure_callback)
         __attribute__((warn_unused_result));
 void destroy_group(uint16_t group_number);
+/**
+ * Returns the members of existing groups whose RDMC connection has failed. A
+ * group cannot be used after that. This is normal for a short time at the end of
+ * a view, because members do not all destroy their groups at the same moment.
+ */
+std::set<uint32_t> broken_connections();
 
 bool send(uint16_t group_number, std::shared_ptr<rdma::memory_region> mr,
           size_t offset, size_t length) __attribute__((warn_unused_result));

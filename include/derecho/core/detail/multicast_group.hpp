@@ -310,6 +310,8 @@ private:
     std::map<subgroup_id_t, uint32_t> subgroup_to_rdmc_group;
     /** Offset to add to member ranks to form RDMC group numbers. */
     uint16_t rdmc_group_num_offset;
+    /** The RDMC groups that this object created and must destroy. */
+    std::vector<uint16_t> rdmc_groups;
     /** false if RDMC groups haven't been created successfully */
     bool rdmc_sst_groups_created = false;
     /** Stores message buffers not currently in use. Protected by
@@ -329,7 +331,10 @@ private:
     std::map<uint32_t, bool> smc_send_in_progress;
     std::vector<uint32_t> committed_sst_index;
     std::vector<uint32_t> num_nulls_queued;
+    /** The last message in this view, in each subgroup, that was not a null and so has a version to persist. */
+    std::vector<message_id_t> last_versioned_message;
     std::vector<int32_t> first_null_index;
+    void end_null_run(subgroup_id_t subgroup_num);
     /** Messages that are ready to be sent, but must wait until the current send finishes. */
     std::vector<std::queue<RDMCMessage>> pending_sends;
     /** Vector of messages that are currently being sent out using RDMC, or boost::none otherwise. */
@@ -346,6 +351,9 @@ private:
     std::map<subgroup_id_t, std::map<message_id_t, RDMCMessage>> locally_stable_rdmc_messages;
     /** Same map as locally_stable_rdmc_messages, but for SST messages */
     std::map<subgroup_id_t, std::map<message_id_t, SSTMessage>> locally_stable_sst_messages;
+    /** Small messages of this node's own from an earlier view, to be sent again once this one can send. */
+    using UnsentMessage = std::vector<uint8_t>;
+    std::map<subgroup_id_t, std::vector<UnsentMessage>> unsent_sst_messages;
     /** For each subgroup, the set of timestamps associated with currently-pending
      * (not yet delivered) messages. Used to compute the stability frontier. */
     std::map<subgroup_id_t, std::set<uint64_t>> pending_message_timestamps;
@@ -511,7 +519,8 @@ private:
                            const std::function<void(uint32_t, volatile uint8_t*, uint32_t)>& sst_receive_handler_lambda);
 
     void update_min_persisted_num(subgroup_id_t subgroup_num, const SubgroupSettings& subgroup_settings,
-                                  uint32_t num_shard_members, DerechoSST& sst);
+                                  uint32_t num_shard_members, DerechoSST& sst,
+                                  const std::vector<char>* failed = nullptr);
 
     void update_min_verified_num(subgroup_id_t subgroup_num, const SubgroupSettings& subgroup_settings,
                                  uint32_t num_shard_members, DerechoSST& sst);
@@ -564,6 +573,15 @@ public:
             std::vector<char> already_failed = {});
 
     ~MulticastGroup();
+    /**
+     * Reports everything that the surviving members have on disk as globally
+     * persistent. A member that failed stopped advancing this frontier, so
+     * without this call nobody would learn that its last messages are safe.
+     * Call once the ragged trim has been delivered and persisted.
+     */
+    void finish_persistence(const std::vector<char>& failed);
+    /** The last delivered message that gets a persistent version, or -1. Any after it are null. */
+    message_id_t get_last_versioned_message(subgroup_id_t subgroup) const { return last_versioned_message.at(subgroup); }
 
     void deliver_messages_upto(const std::vector<int32_t>& max_indices_for_senders, subgroup_id_t subgroup_num, uint32_t num_shard_senders);
     /** Send now internally calls get_sendbuffer_ptr.

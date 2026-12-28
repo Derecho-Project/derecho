@@ -5,6 +5,7 @@
 #include <derecho/config.h>
 #include <derecho/rdmc/rdmc.hpp>
 #include "detail/schedule.hpp"
+#include "detail/util.hpp"
 
 #ifdef USE_VERBS_API
     #include "detail/verbs_helper.hpp"
@@ -100,6 +101,12 @@ private:
     } message_types;
 
 public:
+    /** Members that failed before this group was connected. If any did, it cannot be used. */
+    vector<uint32_t> unreachable;
+    std::shared_ptr<rdma::group_state> state = std::make_shared<rdma::group_state>();
+    void report_broken(uint32_t neighbor) {
+        if(neighbor < members.size()) state->report_broken(members[neighbor]);
+    }
     static void initialize_message_types();
 
     polling_group(uint16_t group_number, size_t block_size,
