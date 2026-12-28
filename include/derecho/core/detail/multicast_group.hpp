@@ -183,7 +183,7 @@ struct MessageBuffer {
     MessageBuffer() {}
     MessageBuffer(size_t size) {
         if(size != 0) {
-            buffer = std::unique_ptr<uint8_t[]>(new uint8_t[size]);
+            buffer = std::unique_ptr<uint8_t[]>(new uint8_t[size]());
             mr = std::make_shared<rdma::memory_region>(buffer.get(), size);
         }
     }

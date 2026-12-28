@@ -171,7 +171,7 @@ using namespace impl;
  * Memory region constructors and member functions
  */
 
-memory_region::memory_region(size_t s) : memory_region(new uint8_t[s], s) {
+memory_region::memory_region(size_t s) : memory_region(new uint8_t[s](), s) {
     allocated_buffer.reset(buffer);
 }
 
@@ -180,8 +180,10 @@ memory_region::memory_region(uint8_t* buf, size_t s) : buffer(buf), size(s) {
 
     const int mr_access = FI_WRITE | FI_REMOTE_READ | FI_REMOTE_WRITE;
 
-    /** touch the memory region before register it, because some libfabric providers might not do that in fi_mr_reg **/
-    memset(reinterpret_cast<void*>(buffer), 0, size);
+    /** Touch each page before registering it, because some libfabric providers might not do that in fi_mr_reg.
+     *  Keep the contents: the caller may be about to send them. **/
+    for(size_t offset = 0; offset < size; offset += 4096) __atomic_fetch_or(buffer + offset, 0, __ATOMIC_RELAXED);
+    __atomic_fetch_or(buffer + size - 1, 0, __ATOMIC_RELAXED);
 
     /** Register the memory, use it to construct a smart pointer */
     fid_mr* raw_mr;
