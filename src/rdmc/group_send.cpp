@@ -282,6 +282,8 @@ void polling_group::send_message(shared_ptr<memory_region> message_mr, size_t of
     // Queueing sends is not supported
     if(receive_step > 0) throw rdmc::group_busy();
     if(send_step > 0) throw rdmc::group_busy();
+    // Neither step advances until the first receiver is ready
+    if(mr) throw rdmc::group_busy();
 
     mr = message_mr;
     mr_offset = offset;
