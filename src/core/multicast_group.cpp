@@ -927,10 +927,10 @@ void MulticastGroup::update_min_persisted_num(subgroup_id_t subgroup_num, const 
     std::lock_guard<std::recursive_mutex> lock(msg_state_mtx);
     // compute the min of the persisted_num
     persistent::version_t min_persisted_num
-            = sst.persisted_num[node_id_to_sst_index.at(subgroup_settings.members[0])][subgroup_num];
+            = __atomic_load_n(&sst.persisted_num[node_id_to_sst_index.at(subgroup_settings.members[0])][subgroup_num], __ATOMIC_ACQUIRE);
     for(uint32_t i = 1; i < num_shard_members; ++i) {
-        persistent::version_t persisted_num_copy = sst.persisted_num[node_id_to_sst_index.at(subgroup_settings.members[i])]
-                                                                    [subgroup_num];
+        persistent::version_t persisted_num_copy = __atomic_load_n(
+                &sst.persisted_num[node_id_to_sst_index.at(subgroup_settings.members[i])][subgroup_num], __ATOMIC_ACQUIRE);
         min_persisted_num = std::min(min_persisted_num, persisted_num_copy);
     }
     // callbacks
@@ -1054,6 +1054,9 @@ void MulticastGroup::register_predicates() {
                     return true;
                 };
                 auto sender_trig = [=](DerechoSST& sst) {
+                    // The sender may have just found that it must wait and be
+                    // about to sleep. It holds this lock until it does.
+                    { std::lock_guard<std::recursive_mutex> lock(msg_state_mtx); }
                     sender_cv.notify_all();
                     next_message_to_deliver[subgroup_num]++;
                 };
@@ -1251,9 +1254,9 @@ void MulticastGroup::check_failures_loop() {
                     auto members = p.second.members;
                     auto sst_indices = get_shard_sst_indices(subgroup_num);
                     // clean up timestamps of persisted messages
-                    auto min_persisted_num = sst->persisted_num[member_index][subgroup_num];
+                    auto min_persisted_num = __atomic_load_n(&sst->persisted_num[member_index][subgroup_num], __ATOMIC_ACQUIRE);
                     for(auto i : sst_indices) {
-                        persistent::version_t persisted_num_copy = sst->persisted_num[i][subgroup_num];
+                        persistent::version_t persisted_num_copy = __atomic_load_n(&sst->persisted_num[i][subgroup_num], __ATOMIC_ACQUIRE);
                         min_persisted_num = std::min(min_persisted_num, persisted_num_copy);
                     }
                     while(!pending_persistence[subgroup_num].empty() && pending_persistence[subgroup_num].begin()->first <= min_persisted_num) {
@@ -1329,6 +1332,15 @@ void MulticastGroup::get_buffer_and_send_auto_null(subgroup_id_t subgroup_num) {
     }
 }
 
+// A compressed header says "the next N messages are null". Once a real message
+// takes an index, later nulls no longer follow the queued ones directly, and
+// counting them together would make receivers skip the real message.
+// Send the queued nulls uncompressed instead. The caller holds msg_state_mtx.
+void MulticastGroup::end_null_run(subgroup_id_t subgroup_num) {
+    first_null_index[subgroup_num] = -1;
+    num_nulls_queued[subgroup_num] = 0;
+}
+
 uint8_t* MulticastGroup::get_sendbuffer_ptr(subgroup_id_t subgroup_num,
                                             long long unsigned int payload_size,
                                             bool cooked_send) {
@@ -1399,6 +1411,7 @@ uint8_t* MulticastGroup::get_sendbuffer_ptr(subgroup_id_t subgroup_num,
 
         next_sends[subgroup_num] = std::move(msg);
         future_message_indices[subgroup_num]++;
+        end_null_run(subgroup_num);
 
         last_transfer_medium[subgroup_num] = true;
         return buf + sizeof(header);
@@ -1426,6 +1439,7 @@ uint8_t* MulticastGroup::get_sendbuffer_ptr(subgroup_id_t subgroup_num,
         ((header*)buf)->num_nulls = 0;
         ((header*)buf)->cooked_send = cooked_send;
         future_message_indices[subgroup_num]++;
+        end_null_run(subgroup_num);
         dbg_default_trace("Subgroup {}: get_sendbuffer_ptr increased future_message_indices to {}",
                           subgroup_num, future_message_indices[subgroup_num]);
 

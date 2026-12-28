@@ -183,7 +183,7 @@ struct MessageBuffer {
     MessageBuffer() {}
     MessageBuffer(size_t size) {
         if(size != 0) {
-            buffer = std::unique_ptr<uint8_t[]>(new uint8_t[size]);
+            buffer = std::unique_ptr<uint8_t[]>(new uint8_t[size]());
             mr = std::make_shared<rdma::memory_region>(buffer.get(), size);
         }
     }
@@ -330,6 +330,7 @@ private:
     std::vector<uint32_t> committed_sst_index;
     std::vector<uint32_t> num_nulls_queued;
     std::vector<int32_t> first_null_index;
+    void end_null_run(subgroup_id_t subgroup_num);
     /** Messages that are ready to be sent, but must wait until the current send finishes. */
     std::vector<std::queue<RDMCMessage>> pending_sends;
     /** Vector of messages that are currently being sent out using RDMC, or boost::none otherwise. */

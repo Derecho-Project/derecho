@@ -62,7 +62,7 @@ class P2PConnectionManager {
      * corresponding mutex in p2p_connections before updating it to avoid lost
      * updates from write conflicts.
      */
-    char* active_p2p_connections;
+    std::atomic<bool>* active_p2p_connections;
 
     uint64_t p2p_buf_size;
     std::atomic<bool> thread_shutdown{false};

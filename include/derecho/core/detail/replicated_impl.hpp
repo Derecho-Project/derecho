@@ -154,6 +154,9 @@ auto Replicated<T>::ordered_send(Args&&... args) {
                     std::forward<Args>(args)...);
             results_ptr = std::move(send_return_struct.results);
             pending_ptr = send_return_struct.pending;
+            // Here, because this runs under the lock that gives the message its place in the order. Replies are
+            // matched to calls by position, so with several sending threads any later moment could swap them.
+            group_rpc_manager.register_rpc_results(subgroup_id, pending_ptr);
         };
 
         std::shared_lock<std::shared_timed_mutex> view_read_lock(group_rpc_manager.view_manager.view_mutex);
@@ -161,7 +164,6 @@ auto Replicated<T>::ordered_send(Args&&... args) {
             return group_rpc_manager.view_manager.curr_view
                     ->multicast_group->send(subgroup_id, payload_size_for_multicast_send, serializer, true);
         });
-        group_rpc_manager.register_rpc_results(subgroup_id, pending_ptr);
         return std::move(*results_ptr);
     } else {
         throw empty_reference_exception{"Attempted to use an empty Replicated<T>"};

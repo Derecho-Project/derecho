@@ -134,6 +134,7 @@ static void default_context() {
     /** Set the completion format to contain additional context */
     g_ctxt.cq_attr.format = FI_CQ_FORMAT_DATA;
     /** Use a file descriptor as the wait object (see polling_loop)*/
+    g_ctxt.eq_attr.wait_obj = FI_WAIT_UNSPEC;
     g_ctxt.cq_attr.wait_obj = FI_WAIT_FD;
     /** Set the size of the local pep address */
     g_ctxt.pep_addr_len = max_lf_addr_size;
@@ -170,7 +171,7 @@ using namespace impl;
  * Memory region constructors and member functions
  */
 
-memory_region::memory_region(size_t s) : memory_region(new uint8_t[s], s) {
+memory_region::memory_region(size_t s) : memory_region(new uint8_t[s](), s) {
     allocated_buffer.reset(buffer);
 }
 
@@ -179,8 +180,10 @@ memory_region::memory_region(uint8_t* buf, size_t s) : buffer(buf), size(s) {
 
     const int mr_access = FI_WRITE | FI_REMOTE_READ | FI_REMOTE_WRITE;
 
-    /** touch the memory region before register it, because some libfabric providers might not do that in fi_mr_reg **/
-    memset(reinterpret_cast<void*>(buffer), 0, size);
+    /** Touch each page before registering it, because some libfabric providers might not do that in fi_mr_reg.
+     *  Keep the contents: the caller may be about to send them. **/
+    for(size_t offset = 0; offset < size; offset += 4096) __atomic_fetch_or(buffer + offset, 0, __ATOMIC_RELAXED);
+    __atomic_fetch_or(buffer + size - 1, 0, __ATOMIC_RELAXED);
 
     /** Register the memory, use it to construct a smart pointer */
     fid_mr* raw_mr;
@@ -314,6 +317,8 @@ void endpoint::connect(size_t remote_index, bool is_lf_server,
             fi_freeinfo(entry.info);
             crash_with_message("Failed to accept connection.\n");
         }
+        fi_freeinfo(entry.info);
+        entry.info = nullptr;
         nRead = fi_eq_sread(this->eq.get(), &event, &entry, sizeof(entry), -1, 0);
         if(nRead != sizeof(entry)) {
             crash_with_message("failed to connect remote. nRead=%ld.\n", nRead);
@@ -333,6 +338,7 @@ void endpoint::connect(size_t remote_index, bool is_lf_server,
         memcpy((void*)client_hints->dest_addr,
                (void*)remote_cm_data.pep_addr,
                (size_t)remote_cm_data.pep_addr_len);
+        client_hints->addr_format = g_ctxt.fi->addr_format;
         client_hints->dest_addrlen = remote_cm_data.pep_addr_len;
         fail_if_nonzero_retry_on_eagain(
                 "fi_getinfo() failed.", CRASH_ON_FAILURE,

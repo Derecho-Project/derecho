@@ -19,7 +19,7 @@ P2PConnectionManager::P2PConnectionManager(const P2PParams params)
         : my_node_id(params.my_node_id),
           rpc_logger(spdlog::get(LoggerFactory::RPC_LOGGER_NAME)),
           p2p_connections(derecho::getConfUInt32(derecho::Conf::DERECHO_MAX_NODE_ID)),
-          active_p2p_connections(new char[derecho::getConfUInt32(derecho::Conf::DERECHO_MAX_NODE_ID)]),
+          active_p2p_connections(new std::atomic<bool>[derecho::getConfUInt32(derecho::Conf::DERECHO_MAX_NODE_ID)]),
           failure_upcall(params.failure_upcall) {
     // HARD-CODED. Adding another request type will break this
 
@@ -198,6 +198,9 @@ void P2PConnectionManager::check_failures_loop() {
             ce_ctxt[node_id].set_remote_id(node_id);
             ce_ctxt[node_id].set_ce_idx(ce_idx);
 
+#ifndef USE_VERBS_API
+            ce_ctxt[node_id].arm_write();
+#endif
             p2p_connections[node_id].second->get_res()->post_remote_write_with_completion(&ce_ctxt[node_id],
                                                                                           p2p_buf_size - sizeof(bool),
                                                                                           sizeof(bool));
@@ -225,7 +228,11 @@ void P2PConnectionManager::check_failures_loop() {
             std::optional<int32_t> result;
             while(true) {
                 // check if polling result is available
+#ifdef USE_VERBS_API
                 result = util::polling_data.get_completion_entry(tid,nid);
+#else
+                result = ce_ctxt.at(nid).write_result();
+#endif
                 if(result) {
                     break;
                 }

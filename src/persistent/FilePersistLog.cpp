@@ -23,6 +23,30 @@ namespace fs = std::filesystem;
 namespace fs = std::experimental::filesystem;
 #endif
 
+void replacePersistentFile(const std::string& temp, const std::string& path,
+                           const void* data, size_t size) {
+    int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if(fd < 0) throw persistent::persistent_file_error("Open persistent replacement", errno);
+    const char* bytes = static_cast<const char*>(data);
+    int error = 0;
+    while(size) {
+        const ssize_t written = write(fd, bytes, size);
+        if(written < 0 && errno == EINTR) continue;
+        if(written <= 0) {
+            error = written < 0 ? errno : EIO;
+            break;
+        }
+        bytes += written;
+        size -= written;
+    }
+    if(!error && fdatasync(fd)) error = errno;
+    if(close(fd) && !error) error = errno;
+    if(error) throw persistent::persistent_file_error("Sync persistent replacement", error);
+    if(rename(temp.c_str(), path.c_str()))
+        throw persistent::persistent_file_error("Rename persistent replacement", errno);
+    syncPersistentParent(path);
+}
+
 using namespace std;
 
 namespace persistent {
@@ -141,8 +165,8 @@ void FilePersistLog::load() {
         m_persMetaHeader.fields.tail = INVALID_INDEX;
         m_persMetaHeader.fields.ver = INVALID_VERSION;
         // persist the header
-        FPL_RDLOCK;
         FPL_PERS_LOCK;
+        FPL_RDLOCK;
 
         try {
             persistMetaHeaderAtomically(&m_currMetaHeader);
@@ -155,8 +179,8 @@ void FilePersistLog::load() {
         FPL_UNLOCK;
         dbg_info(m_logger, "{0}:new header initialized.", this->m_sName);
     } else {  // load meta header from disk
-        FPL_WRLOCK;
         FPL_PERS_LOCK;
+        FPL_WRLOCK;
         try {
             int fd = open(this->m_sMetaFile.c_str(), O_RDONLY);
             if(fd == -1) {
@@ -784,21 +808,7 @@ void FilePersistLog::persistMetaHeaderAtomically(MetaHeader* pShadowHeader) {
     // STEP 1: get file name
     const string swpFile = this->m_sMetaFile + "." + SWAP_FILE_SUFFIX;
 
-    // STEP 2: write current meta header to swap file
-    int fd = open(swpFile.c_str(), O_RDWR | O_CREAT, S_IWUSR | S_IRUSR | S_IRGRP | S_IWGRP | S_IROTH);
-    if(fd == -1) {
-        throw persistent_file_error("Failed to open file.", errno);
-    }
-    ssize_t nWrite = write(fd, pShadowHeader, sizeof(MetaHeader));
-    if(nWrite != sizeof(MetaHeader)) {
-        throw persistent_file_error("Failed to write file.", errno);
-    }
-    close(fd);
-
-    // STEP 3: atomically update the meta file
-    if(rename(swpFile.c_str(), this->m_sMetaFile.c_str()) != 0) {
-        throw persistent_file_error("Failed to rename file.", errno);
-    }
+    replacePersistentFile(swpFile, m_sMetaFile, pShadowHeader, sizeof(MetaHeader));
 
     // STEP 4: update the persisted header in memory
     m_persMetaHeader = *pShadowHeader;
@@ -994,6 +1004,7 @@ bool FilePersistLog::checkOrCreateDataFile() {
 
 void FilePersistLog::truncate(version_t ver) {
     dbg_trace(m_logger, "{0} truncate at version: {1}.", this->m_sName, ver);
+    FPL_PERS_LOCK;
     FPL_WRLOCK;
     // STEP 1: search for the log entry
     // TODO
@@ -1019,7 +1030,6 @@ void FilePersistLog::truncate(version_t ver) {
     if(m_currMetaHeader.fields.ver > ver)
         m_currMetaHeader.fields.ver = ver;
     // STEP 3: update PERSISTENT STATE
-    FPL_PERS_LOCK;
     try {
         persistMetaHeaderAtomically(&m_currMetaHeader);
     } catch(std::exception& e) {

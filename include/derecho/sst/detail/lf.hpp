@@ -11,6 +11,8 @@
 #include <derecho/core/detail/connection_manager.hpp>
 #include <derecho/utils/logger.hpp>
 
+#include <atomic>
+#include <optional>
 #include <iostream>
 #include <map>
 #include <rdma/fabric.h>
@@ -60,6 +62,22 @@ public:
     inline void set_ce_idx(const uint32_t& idx) { _ce_idx = idx; }
     inline void set_remote_id(const uint32_t& rid) { _remote_id = rid; }
     inline bool is_managed() { return _managed; }
+    // Only SST writes and failure probes opt into request-scoped completion.
+    uintptr_t arm_write();
+    static bool finish_write(void* context, int32_t result);
+    ~lf_completion_entry_ctxt();
+    void* write_context() {
+        return token ? reinterpret_cast<void*>(token) : static_cast<void*>(this);
+    }
+    std::optional<int32_t> write_result() const {
+        const auto value = outcome.load(std::memory_order_acquire);
+        if(value) return value;
+        return {};
+    }
+
+private:
+    uintptr_t token = 0;
+    std::atomic<int32_t> outcome{0};
 };
 
 /**

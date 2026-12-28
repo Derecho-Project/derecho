@@ -51,6 +51,7 @@ socket::socket(std::string server_ip, uint16_t server_port, bool retry)
             ;
     } else {
         if(connect(sock, (sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
+            close(sock);
             throw connection_failure(server_ip);
         }
     }
@@ -62,6 +63,8 @@ socket::socket(socket&& s) : sock(s.sock), remote_ip(s.remote_ip), remote_port(s
 }
 
 socket& socket::operator=(socket&& s) {
+    if(this == &s) return *this;
+    if(sock >= 0) close(sock);
     sock = s.sock;
     s.sock = -1;
     remote_ip = std::move(s.remote_ip);
@@ -77,6 +80,7 @@ socket::~socket() {
 bool socket::is_empty() const noexcept { return sock == -1; }
 
 int socket::try_connect(std::string servername, uint16_t port, int timeout_ms) {
+    if(sock >= 0) close(sock);
     sock = ::socket(AF_INET, SOCK_STREAM, 0);
     if(sock < 0) throw connection_failure(servername);
 
@@ -142,7 +146,9 @@ int socket::try_connect(std::string servername, uint16_t port, int timeout_ms) {
         sock_flags &= ~O_NONBLOCK;
         return_code = fcntl(sock, F_SETFL, sock_flags);  //This should return 0
     } else {
+        // The number can be reused at once by another thread's connection.
         close(sock);
+        sock = -1;
     }
     close(epoll_fd);
     return return_code;

@@ -217,9 +217,9 @@ private:
 
     /** Array with one entry for each row index, tracking whether the row is
      *  marked frozen (meaning its corresponding remote node has crashed). */
-    std::vector<bool> row_is_frozen;
+    std::vector<std::atomic<bool>> row_is_frozen;
     /** The number of rows that have been frozen. */
-    int num_frozen{0};
+    std::atomic<int> num_frozen{0};
     /** The function to call when a remote node appears to have failed. */
     failure_upcall_t failure_upcall;
     /** Mutex for failure detection and row freezing. */
@@ -262,6 +262,7 @@ public:
 
         std::iota(all_indices.begin(), all_indices.end(), 0);
 
+        for(auto& frozen : row_is_frozen) frozen.store(false, std::memory_order_relaxed);
         if(!params.already_failed.empty()) {
             assert(params.already_failed.size() == num_members);
             for(size_t index = 0; index < params.already_failed.size(); ++index) {
