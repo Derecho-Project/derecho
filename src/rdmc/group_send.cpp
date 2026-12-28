@@ -285,12 +285,14 @@ void polling_group::send_message(shared_ptr<memory_region> message_mr, size_t of
     // Neither step advances until the first receiver is ready
     if(mr) throw rdmc::group_busy();
 
+    // Check this before changing any state
+    if((length - 1) / block_size + 1 > std::numeric_limits<uint16_t>::max())
+        throw rdmc::invalid_args();
+
     mr = message_mr;
     mr_offset = offset;
     message_size = length;
     num_blocks = (message_size - 1) / block_size + 1;
-    if(num_blocks > std::numeric_limits<uint16_t>::max())
-        throw rdmc::invalid_args();
     // printf("message_size = %lu, block_size = %lu, num_blocks = %lu\n",
     //        message_size, block_size, num_blocks);
     LOG_EVENT(group_number, message_number, -1, "send_message");
