@@ -593,7 +593,16 @@ void ViewManager::finish_setup() {
     if(curr_view->vid != 0 && curr_view->my_rank != curr_view->find_rank_of_leader()) {
         // If this node is joining an existing group with a non-initial view, copy the leader's num_changes, num_acked, and num_committed
         // Otherwise, you'll immediately think that there's a new proposed view change because gmsSST.num_changes[leader] > num_acked[my_rank]
-        curr_view->gmsSST->init_local_change_proposals(curr_view->find_rank_of_leader());
+        // The leader may have died since it admitted this node, before its row arrived. Then use the next
+        // member's row. num_installed is the last of these counters to arrive, and is zero only after a total restart.
+        int source = curr_view->find_rank_of_leader();
+        for(int rank = source; rank < curr_view->num_members; ++rank) {
+            if(rank != curr_view->my_rank && __atomic_load_n(&curr_view->gmsSST->num_installed[rank], __ATOMIC_ACQUIRE) > 0) {
+                source = rank;
+                break;
+            }
+        }
+        curr_view->gmsSST->init_local_change_proposals(source);
         curr_view->gmsSST->push_row_except_slots();
         dbg_debug(vm_logger, "Joining node initialized its SST row from the leader");
     }

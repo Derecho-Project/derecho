@@ -65,6 +65,12 @@ void DerechoSST::init_local_change_proposals(const int other_row) {
     const int local_row = get_local_index();
     static thread_local std::mutex copy_mutex;
     std::unique_lock<std::mutex> lock(copy_mutex);
+    // Read the counters first, and num_changes last. Otherwise a proposal that arrives
+    // during this copy could be counted here without its contents.
+    const int acked = __atomic_load_n(&num_acked[other_row], __ATOMIC_ACQUIRE);
+    const int committed = __atomic_load_n(&num_committed[other_row], __ATOMIC_ACQUIRE);
+    const int installed = __atomic_load_n(&num_installed[other_row], __ATOMIC_ACQUIRE);
+    const int proposed = __atomic_load_n(&num_changes[other_row], __ATOMIC_ACQUIRE);
     memcpy(const_cast<ChangeProposal*>(changes[local_row]),
            const_cast<const ChangeProposal*>(changes[other_row]),
            changes.size() * sizeof(ChangeProposal));
@@ -86,10 +92,10 @@ void DerechoSST::init_local_change_proposals(const int other_row) {
     memcpy(const_cast<uint16_t*>(joiner_external_ports[local_row]),
            const_cast<const uint16_t*>(joiner_external_ports[other_row]),
            joiner_external_ports.size() * sizeof(uint16_t));
-    num_changes[local_row] = num_changes[other_row];
-    num_committed[local_row] = num_committed[other_row];
-    num_acked[local_row] = num_acked[other_row];
-    num_installed[local_row] = num_installed[other_row];
+    num_changes[local_row] = proposed;
+    num_committed[local_row] = committed;
+    num_acked[local_row] = acked;
+    num_installed[local_row] = installed;
 }
 
 void DerechoSST::push_row_except_slots() {
